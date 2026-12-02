@@ -36,11 +36,8 @@ than silently replacing it with a different value.
 
 ## 2. Prepare once
 
-Run commands in PowerShell from the project root:
-
-```powershell
-Set-Location C:\LocalProject\Bachelor_Project\Zivid-V3
-```
+Run commands in PowerShell from the repository root (the folder containing
+`zivid_detection/`).
 
 - Close Zivid Studio before capturing. Keep camera position, working distance,
   lighting and projector brightness unchanged.
