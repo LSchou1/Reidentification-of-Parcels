@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest==9.2.0
+# Existing synthetic barcode geometry tests use this independent fixture encoder.
+zxing-cpp==3.1.1

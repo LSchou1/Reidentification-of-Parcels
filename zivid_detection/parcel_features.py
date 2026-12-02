@@ -1,0 +1,378 @@
+"""Find parcels in the height map and extract simple re-identification features.
+
+Fixed version of the "simple features" draft:
+  * Segmentation thresholds the height above the conveyor (in mm, float) and runs ``findContours`` directly
+    on the cleaned binary mask (no Canny, so outlines are closed and filled).
+  * Area, circumference, length/width and volume are measured in millimetres in a top view of the belt
+    (3D points projected onto the conveyor plane), so they do not depend on parcel height or position.
+  * Hue is a circular mean over saturated pixels only (red no longer averages to cyan), and is ``None``
+    for white/grey/black parcels where hue is meaningless.
+  * Anything already present on the empty belt (guards, rails) is masked out. Objects cut off by the top or
+    bottom field-of-view edge (parcels entering/leaving along the belt) are not parcels; they can be returned
+    as ``PartialParcel``. Touching only the left/right view edge does not make a parcel partial.
+
+All masks/contours here are in point-cloud resolution (half of the 2D image with Standstill-Defaults.yml).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+
+
+@dataclass
+class ParcelConfig:
+    min_height_mm: float = 6.0  # teammate's binary threshold (mmPerIntensity = 1)
+    min_area_mm2: float = 5000.0  # ~7 x 7 cm; replaces the 25000 px limit, which depended on distance
+    open_px: int = 5  # removes isolated noise
+    close_px: int = 9  # fills small holes/missing points on shiny bags
+    top_view_mm: float = 2.0  # grid size of the top view used for mm measurements
+    ignore_border_touching: bool = True  # also covers the camera's no-data band around the field of view
+    fov_margin_px: int = 15  # contours this close to the field-of-view edge are cut off (partial parcels)
+    fov_smooth_px: int = 31  # median window of the field-of-view edge, so dark spots/shadows do not dent it
+    partial_sides: tuple = ("top", "bottom")  # view edges along the belt travel: cut off there = partial parcel
+    background_margin_px: int = 7  # growth of the empty-belt obstacle mask (rails etc.)
+    min_saturation: int = 40  # 0-255; pixels below are "uncoloured" and do not vote for hue
+    min_value: int = 40
+
+
+@dataclass
+class Parcel:
+    contour: np.ndarray = field(repr=False)  # (N, 1, 2) in point-cloud pixels (x, y)
+    mask: np.ndarray = field(repr=False)  # bool, point-cloud resolution
+    area_px: float = 0.0
+    circumference_px: float = 0.0
+    area_mm2: float | None = None
+    circumference_mm: float | None = None
+    length_mm: float | None = None
+    width_mm: float | None = None
+    orientation_deg: float | None = None  # long axis in conveyor XY
+    max_height_mm: float | None = None  # robust (99th percentile) height above the belt
+    mean_height_mm: float | None = None
+    volume_cm3: float | None = None  # top-view footprint x height (assumes solid below the visible top)
+    highest_point_px: tuple | None = None  # (row, column) in the point cloud
+    highest_point_xyz_mm: list | None = None
+    center_xyz_mm: list | None = None
+    center_plane_mm: list | None = None  # centre of the top-view footprint rectangle in conveyor XY
+    hue_deg: float | None = None  # 0-360, None when the parcel is not coloured
+    saturation: float | None = None  # mean over the parcel, 0-255 (teammate's definition)
+    value: float | None = None  # mean brightness, 0-255
+    colored_fraction: float | None = None
+    color_lab: list | None = None  # median CIE-LAB of the parcel (OpenCV 8-bit scale, like Label.paper_lab)
+
+    @property
+    def center_px(self):
+        moments = cv2.moments(self.contour)
+        if moments["m00"] == 0:
+            return self.contour.reshape(-1, 2).mean(axis=0)
+        return np.array([moments["m10"] / moments["m00"], moments["m01"] / moments["m00"]])
+
+    def contains_cloud_pixel(self, row, column):
+        return 0 <= row < self.mask.shape[0] and 0 <= column < self.mask.shape[1] and bool(self.mask[row, column])
+
+    def to_dict(self):
+        def r(value, digits=1):
+            return None if value is None else round(float(value), digits)
+
+        return {
+            "center_px": [round(float(v), 1) for v in self.center_px],
+            "area_px": r(self.area_px, 0),
+            "circumference_px": r(self.circumference_px),
+            "area_mm2": r(self.area_mm2, 0),
+            "circumference_mm": r(self.circumference_mm),
+            "length_mm": r(self.length_mm),
+            "width_mm": r(self.width_mm),
+            "orientation_deg": r(self.orientation_deg),
+            "max_height_mm": r(self.max_height_mm),
+            "mean_height_mm": r(self.mean_height_mm),
+            "volume_cm3": r(self.volume_cm3, 0),
+            "highest_point_px": None if self.highest_point_px is None else list(self.highest_point_px),
+            "highest_point_xyz_mm": None if self.highest_point_xyz_mm is None else [r(v) for v in self.highest_point_xyz_mm],
+            "center_xyz_mm": None if self.center_xyz_mm is None else [r(v) for v in self.center_xyz_mm],
+            "center_plane_mm": None if self.center_plane_mm is None else [r(v) for v in self.center_plane_mm],
+            "bbox_px": [int(v) for v in cv2.boundingRect(self.contour)],
+            "hue_deg": r(self.hue_deg),
+            "saturation": r(self.saturation),
+            "value": r(self.value),
+            "colored_fraction": r(self.colored_fraction, 3),
+            "color_lab": None if self.color_lab is None else [r(v) for v in self.color_lab],
+        }
+
+
+# ------------------------------------------------------------------------------- simple features (fixed)
+def _edge_profile(valid, smooth_px):
+    """Per column, the first and last row of the field of view (rows+1/-1 where a column has no data)."""
+    rows = valid.shape[0]
+    has = valid.any(axis=0)
+    first = np.where(has, valid.argmax(axis=0), rows).astype(np.float32)
+    last = np.where(has, rows - 1 - valid[::-1].argmax(axis=0), -1).astype(np.float32)
+    if smooth_px > 1 and len(first) >= smooth_px:
+        from scipy.ndimage import median_filter
+
+        first = median_filter(first, smooth_px, mode="nearest")
+        last = median_filter(last, smooth_px, mode="nearest")
+    return first, last
+
+
+def _field_of_view(height_map, config: ParcelConfig):
+    valid = cv2.morphologyEx(np.isfinite(height_map).astype(np.uint8), cv2.MORPH_OPEN,
+                             np.ones((5, 5), np.uint8)).astype(bool)
+    rows, cols = valid.shape
+    top, bottom = _edge_profile(valid, config.fov_smooth_px)
+    left, right = _edge_profile(valid.T, config.fov_smooth_px)
+    row_index, col_index = np.arange(rows)[:, None], np.arange(cols)[None, :]
+    inside = ((row_index >= top[None, :]) & (row_index <= bottom[None, :])
+              & (col_index >= left[:, None]) & (col_index <= right[:, None]))
+    inside[[0, -1], :] = False
+    inside[:, [0, -1]] = False
+    size = 2 * config.fov_margin_px + 1
+    edge = cv2.dilate((~inside).astype(np.uint8), np.ones((size, size), np.uint8)).astype(bool)
+    return edge, (top, bottom, left, right)
+
+
+def field_of_view_edge(height_map, config: ParcelConfig | None = None):
+    """Bool mask of pixels within ``fov_margin_px`` of the camera's field-of-view edge or the image border.
+
+    The camera returns no points in a band around the image (wider on some sides, it varies with the
+    scene), so a parcel cut off by that band does not touch the image border. The field of view is taken
+    per column (top/bottom) and per row (left/right) from the valid points: holes and shadows *inside* the
+    view do not count as its edge, and a median over ``fov_smooth_px`` ignores stray points in the band.
+    """
+    return _field_of_view(height_map, config or ParcelConfig())[0]
+
+
+def clipped_sides(contour, edge_mask, margin_px, profiles):
+    """Which field-of-view edges ("top", "bottom", "left", "right") cut off a contour.
+
+    ``profiles`` are the view's per-column top/bottom and per-row left/right limits. Each contour point on
+    the edge counts for the limit it is closest to, straight up, down, left or right, so a slanted or
+    curved edge is still named after the side of the view it belongs to.
+    """
+    points = contour.reshape(-1, 2)
+    on_edge = points[edge_mask[points[:, 1], points[:, 0]]]
+    if not len(on_edge):
+        return []
+    top, bottom, left, right = profiles
+    rows, cols = edge_mask.shape
+    x, y = on_edge[:, 0], on_edge[:, 1]
+    distances = np.stack([np.minimum(y - top[x], y), np.minimum(bottom[x] - y, rows - 1 - y),
+                          np.minimum(x - left[y], x), np.minimum(right[y] - x, cols - 1 - x)])
+    counts = np.bincount(distances.argmin(axis=0), minlength=4)
+    sides = [side for side, count in zip(("top", "bottom", "left", "right"), counts) if count >= 2 * margin_px]
+    return sides or [("top", "bottom", "left", "right")[int(counts.argmax())]]
+
+
+def get_parcel_contours(height_map, config: ParcelConfig | None = None, ignore_mask=None, partial=None):
+    """Outer contours of everything higher than ``min_height_mm`` above the belt (point-cloud pixels).
+
+    ``height_map`` is a float array in mm (NaN = no data). Contours smaller than ``min_area_mm2`` are
+    filtered later, in ``extract_parcels``, where the mm scale is known. With ``ignore_border_touching``,
+    contours cut off by one of the ``partial_sides`` of the field of view are left out; pass a list as
+    ``partial`` to receive them as ``(contour, sides)`` (all cut-off sides, e.g. top and left).
+    """
+    config = config or ParcelConfig()
+    binary = (np.nan_to_num(height_map, nan=0.0) > config.min_height_mm).astype(np.uint8) * 255
+    if ignore_mask is not None:
+        binary[ignore_mask] = 0
+    binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((config.open_px, config.open_px), np.uint8))
+    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((config.close_px, config.close_px), np.uint8))
+    contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not config.ignore_border_touching:
+        return list(contours)
+    edge, profiles = _field_of_view(height_map, config) if contours else (None, None)
+    result = []
+    for contour in contours:
+        sides = clipped_sides(contour, edge, config.fov_margin_px, profiles)
+        if not set(sides) & set(config.partial_sides):
+            result.append(contour)
+        elif partial is not None:
+            partial.append((contour, sides))
+    return result
+
+
+def get_parcel_circumference(parcel_contour):
+    return cv2.arcLength(parcel_contour, True)
+
+
+def get_parcel_area(parcel_contour):
+    return cv2.contourArea(parcel_contour)
+
+
+def get_parcel_hue_saturation(color_img, parcel_mask, min_saturation=40, min_value=40, color_hsv=None):
+    """Return (hue_deg, mean_saturation, mean_value, colored_fraction) inside a bool mask.
+
+    ``color_img`` is BGR, aligned with the mask. Hue is the circular mean over saturated, non-dark pixels
+    (OpenCV hue 0-179 -> degrees 0-360) and ``None`` if fewer than 5 % of the pixels are coloured.
+    """
+    hsv = (cv2.cvtColor(color_img, cv2.COLOR_BGR2HSV) if color_hsv is None else color_hsv)[parcel_mask]
+    if len(hsv) == 0:
+        return None, None, None, None
+    hue = hsv[:, 0].astype(np.float64) * 2.0
+    saturation = hsv[:, 1].astype(np.float64)
+    value = hsv[:, 2].astype(np.float64)
+    colored = (saturation >= min_saturation) & (value >= min_value)
+    colored_fraction = float(colored.mean())
+    hue_deg = None
+    if colored_fraction >= 0.05:
+        radians = np.radians(hue[colored])
+        weights = saturation[colored]
+        hue_deg = float(np.degrees(np.arctan2(np.sum(weights * np.sin(radians)), np.sum(weights * np.cos(radians)))) % 360.0)
+    return hue_deg, float(saturation.mean()), float(value.mean()), colored_fraction
+
+
+# ---------------------------------------------------------------------------------------- pipeline
+def height_map(xyz, plane):
+    """Height above the conveyor in mm (float32, NaN where the camera has no point)."""
+    return plane.heights(xyz).astype(np.float32)
+
+
+def background_mask(empty_xyz, plane, config: ParcelConfig | None = None):
+    """Pixels that are already high on the empty belt (rails, guards); only valid for a fixed camera."""
+    config = config or ParcelConfig()
+    high = (np.nan_to_num(height_map(empty_xyz, plane), nan=0.0) > config.min_height_mm).astype(np.uint8)
+    size = 2 * config.background_margin_px + 1
+    return cv2.dilate(high, np.ones((size, size), np.uint8)).astype(bool)
+
+
+def empty_belt_mismatch(heights, empty_shape, below_mm=15.0, max_below_fraction=0.05):
+    """Why the empty-belt capture does not fit this frame's camera placement, or None if it fits.
+
+    Nothing can be below the belt, so many points far below the empty-belt plane mean the camera moved (or the
+    capture is from another setup). Matching captures have < 0.5 % of points 15 mm below; a mismatch > 10 %.
+    """
+    if tuple(empty_shape) != tuple(heights.shape):
+        return f"point cloud is {heights.shape[1]}x{heights.shape[0]}, the empty belt {empty_shape[1]}x{empty_shape[0]}"
+    valid = heights[np.isfinite(heights)]
+    below = float(np.mean(valid < -below_mm)) if valid.size else 0.0
+    if below > max_below_fraction:
+        return f"{below:.0%} of the points are more than {below_mm:g} mm below the empty-belt plane"
+    return None
+
+
+def _top_view(points_plane, cell_mm, close_px=3):
+    """Rasterize plane coordinates (N, 3) into a top-view grid; returns (mask, max height per cell, origin)."""
+    origin = points_plane[:, :2].min(axis=0) - 2 * cell_mm
+    cells = np.floor((points_plane[:, :2] - origin) / cell_mm).astype(np.int64)
+    shape = (int(cells[:, 1].max()) + 3, int(cells[:, 0].max()) + 3)
+    heights = np.zeros(shape, np.float32)
+    np.maximum.at(heights, (cells[:, 1], cells[:, 0]), points_plane[:, 2].astype(np.float32))
+    hit = (heights > 0).astype(np.uint8)
+    hit = cv2.morphologyEx(hit, cv2.MORPH_CLOSE, np.ones((close_px, close_px), np.uint8))
+    return hit, heights, origin
+
+
+def measure_parcel(parcel: Parcel, xyz, heights, plane, color_img=None, config: ParcelConfig | None = None,
+                   color_lab=None, color_hsv=None):
+    config = config or ParcelConfig()
+    inside = parcel.mask & np.isfinite(heights) & (heights > config.min_height_mm)
+    if inside.sum() < 10:
+        return
+    parcel_heights = heights[inside]
+    parcel.max_height_mm = float(np.percentile(parcel_heights, 99))
+    parcel.mean_height_mm = float(parcel_heights.mean())
+    parcel.center_xyz_mm = xyz[inside].mean(axis=0).tolist()
+
+    smoothed = cv2.medianBlur(np.where(inside, heights, 0.0).astype(np.float32), 5)
+    row, column = np.unravel_index(np.argmax(np.where(inside, smoothed, -np.inf)), smoothed.shape)
+    parcel.highest_point_px = (int(row), int(column))
+    parcel.highest_point_xyz_mm = xyz[row, column].tolist()
+
+    cell = config.top_view_mm
+    hit, cell_heights, origin = _top_view(plane.to_plane_coords(xyz[inside]), cell)
+    contours, _ = cv2.findContours(hit, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    outline = max(contours, key=cv2.contourArea)
+    footprint = np.zeros_like(hit)
+    cv2.drawContours(footprint, [outline], -1, 1, -1)
+    parcel.area_mm2 = float(footprint.sum() * cell * cell)
+    parcel.circumference_mm = float(cv2.arcLength(outline, True) * cell)
+    rect = cv2.minAreaRect(outline)
+    (w, h) = rect[1]
+    parcel.length_mm, parcel.width_mm = float(max(w, h) * cell), float(min(w, h) * cell)
+    corners = cv2.boxPoints(rect)
+    edges = [corners[1] - corners[0], corners[2] - corners[1]]
+    long_edge = max(edges, key=np.linalg.norm)  # grid x/y are conveyor x/y, so this angle is in conveyor XY
+    parcel.orientation_deg = (float(np.degrees(np.arctan2(long_edge[1], long_edge[0]))) + 90.0) % 180.0 - 90.0
+    parcel.center_plane_mm = (origin + (np.asarray(rect[0]) + 0.5) * cell).tolist()
+
+    # Empty cells inside the outline (holes in the point cloud) get the median parcel height.
+    footprint_heights = np.where(cell_heights > 0, cell_heights, np.median(parcel_heights))[footprint.astype(bool)]
+    parcel.volume_cm3 = float(footprint_heights.sum() * cell * cell / 1000.0)
+
+    if color_img is not None:
+        parcel.hue_deg, parcel.saturation, parcel.value, parcel.colored_fraction = get_parcel_hue_saturation(
+            color_img, parcel.mask, config.min_saturation, config.min_value, color_hsv
+        )
+        lab = median_lab(color_img, parcel.mask, color_lab)
+        if lab is not None:
+            parcel.color_lab = lab
+
+
+def median_lab(color_img, mask, color_lab=None):
+    """Median CIE-LAB (OpenCV 8-bit scale) of the BGR pixels under ``mask``, or None if it is empty."""
+    lab = (cv2.cvtColor(color_img, cv2.COLOR_BGR2LAB) if color_lab is None else color_lab)[mask]
+    return np.median(lab, axis=0).astype(float).tolist() if len(lab) else None
+
+
+@dataclass
+class PartialParcel:
+    """An object cut off by the field-of-view edge (entering/leaving): recorded and drawn, never catalogued."""
+
+    contour: np.ndarray = field(repr=False)
+    sides: list
+    area_mm2: float | None = None  # of the visible part (convex hull in the belt plane)
+
+    @property
+    def center_px(self):
+        return self.contour.reshape(-1, 2).mean(axis=0)
+
+    def to_dict(self):
+        return {
+            "center_px": [round(float(v), 1) for v in self.center_px],
+            "bbox_px": [int(v) for v in cv2.boundingRect(self.contour)],
+            "clipped": self.sides,
+            "visible_area_mm2": None if self.area_mm2 is None else round(float(self.area_mm2)),
+        }
+
+
+def _visible_area_mm2(contour, xyz, plane):
+    points = contour.reshape(-1, 2)
+    outline = xyz[points[:, 1], points[:, 0]]
+    outline = outline[np.all(np.isfinite(outline), axis=1)]
+    if len(outline) < 3:
+        return None
+    flat = plane.to_plane_coords(outline)[:, :2].astype(np.float32)
+    return float(cv2.contourArea(cv2.convexHull(flat)))
+
+
+def extract_parcels(xyz, plane, color_img=None, config: ParcelConfig | None = None, ignore_mask=None,
+                    heights=None, color_lab=None, partial=None):
+    """Find and measure parcels; optional frame-wide ``heights``/``color_lab`` avoid repeated conversions.
+
+    ``color_img`` must be BGR aligned with the point cloud; supplied LAB must be its OpenCV 8-bit conversion.
+    Pass a list as ``partial`` to receive the parcels cut off by the field-of-view edge (``PartialParcel``).
+    """
+    config = config or ParcelConfig()
+    if heights is None:
+        heights = height_map(xyz, plane)
+    if color_img is not None and color_lab is None:
+        color_lab = cv2.cvtColor(color_img, cv2.COLOR_BGR2LAB)
+    color_hsv = None if color_img is None else cv2.cvtColor(color_img, cv2.COLOR_BGR2HSV)
+    parcels = []
+    clipped = [] if partial is not None else None
+    for contour in get_parcel_contours(heights, config, ignore_mask, clipped):
+        mask = np.zeros(heights.shape, np.uint8)
+        cv2.drawContours(mask, [contour], -1, 1, -1)
+        parcel = Parcel(contour, mask.astype(bool), get_parcel_area(contour), get_parcel_circumference(contour))
+        measure_parcel(parcel, xyz, heights, plane, color_img, config, color_lab, color_hsv)
+        if parcel.area_mm2 is not None and parcel.area_mm2 >= config.min_area_mm2:
+            parcels.append(parcel)
+    parcels.sort(key=lambda p: (p.center_px[1], p.center_px[0]))
+    if partial is not None:
+        for contour, sides in clipped:
+            area = _visible_area_mm2(contour, xyz, plane)
+            if area is not None and area >= config.min_area_mm2:
+                partial.append(PartialParcel(contour, sides, area))
+        partial.sort(key=lambda p: (p.center_px[1], p.center_px[0]))
+    return parcels

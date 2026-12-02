@@ -1,0 +1,25 @@
+{
+  "_comment": "Test datasets for: python parcel_catalog.py --dataset NAME | --all | --list-datasets. Paths are relative to this file. A dataset may override any default. Every dataset needs an empty-belt capture (empty_conveyor) recorded with its camera placement.",
+  "defaults": {
+    "empty_conveyor": "..\\data\\zivid\\raw\\Test-Captures-EmptyConveyor-RGB",
+    "conveyor_transform": "configs\\ConveyorTransformV2.yml",
+    "results_root": "..\\data\\zivid\\results\\Results-Catalog"
+  },
+  "datasets": {
+    "Standstill": {"input": "..\\data\\zivid\\raw\\Test-Captures-SpeedTest-Standstill", "speed_mm_s": 0},
+    "VolumeData": {"input": "..\\data\\zivid\\raw\\Test-Captures-VolumeData", "speed_mm_s": 0},
+    "SpeedTest-01ms": {"input": "..\\data\\zivid\\raw\\Test-Captures-SpeedTest-01ms", "speed_mm_s": 100},
+    "SpeedTest-02ms": {"input": "..\\data\\zivid\\raw\\Test-Captures-SpeedTest-02ms", "speed_mm_s": 200},
+    "SpeedTest-03ms": {"input": "..\\data\\zivid\\raw\\Test-Captures-SpeedTest-03ms", "speed_mm_s": 300},
+    "FastSpeed": {
+      "input": "..\\data\\zivid\\raw\\Test-Captures-FastSpeed-MainData",
+      "speed_mm_s": 200,
+      "_comment": "Camera placed differently: old transform, and the V2 empty-belt capture does not fit. Record an empty belt in this placement into ../data/zivid/raw/Test-Captures-FastSpeed-EmptyConveyor using capture_sequence.py with explicit matching --settings.",
+      "conveyor_transform": "configs\\ConveyorTransform.yml",
+      "empty_conveyor": "..\\data\\zivid\\raw\\Test-Captures-FastSpeed-EmptyConveyor"
+    },
+    "FastSpeed-MainDataV2": {"input": "..\\data\\zivid\\raw\\Test-Captures-FastSpeed-MainDataV2", "speed_mm_s": 200},
+    "LabelsDown": {"input": "..\\data\\zivid\\raw\\Test-Captures-LabelsDown", "speed_mm_s": 200},
+    "Overlap": {"input": "..\\data\\zivid\\raw\\Test-Captures-Overlap", "speed_mm_s": 200}
+  }
+}

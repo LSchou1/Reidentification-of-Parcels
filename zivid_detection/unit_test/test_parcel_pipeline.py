@@ -1,0 +1,386 @@
+"""Checks for parcel segmentation/features and the capture + analysis pipeline: python -m pytest -q."""
+
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import MagicMock, patch
+
+import cv2
+import numpy as np
+
+from capture_sequence import capture_loop, parse_arguments as capture_arguments
+from conveyor_color import corrected_cloud_bgr, project, resample_colors, sample_bilinear
+from label_features import ConveyorPlane, PixelMapping
+from parcel_features import Parcel, background_mask, empty_belt_mismatch, extract_parcels, get_parcel_hue_saturation
+from parcel_pipeline import (FrameAnalysis, FrameAnalyzer, ResultWriter, StageTimings, _init_saved_worker, assign_labels, main,
+                             material_color, parse_arguments, saved_frame_results)
+
+SAMPLE_DIR = Path(__file__).resolve().parents[2] / "data" / "zivid" / "fixtures" / "Standstill-Capture-Baseline"
+EMPTY_DIR = Path(__file__).resolve().parents[2] / "data" / "zivid" / "raw" / "Test-Captures-EmptyConveyor-RGB"
+
+
+def scene(boxes, shape=(300, 400), distance=1000.0):
+    """Belt 1 m below the camera, 1 mm per point; boxes = (row, col, rows, cols, height_mm)."""
+    rows, cols = np.mgrid[: shape[0], : shape[1]].astype(np.float32)
+    heights = np.zeros(shape, np.float32)
+    for row, col, n_rows, n_cols, height in boxes:
+        heights[row : row + n_rows, col : col + n_cols] = height
+    xyz = np.dstack([cols, rows, distance - heights]).astype(np.float32)
+    plane = ConveyorPlane.from_normal([0, 0, -1], [0, 0, distance])
+    return xyz, plane
+
+
+class ParcelFeatureTests(unittest.TestCase):
+    def test_empty_belt_fit_ignores_guards_and_rejects_a_busy_scene(self):
+        xyz, _ = scene([(0, 0, 300, 25, 80.0), (0, 375, 300, 25, 80.0)])  # raised side guards
+        rows, cols = np.mgrid[:300, :400].astype(np.float32)
+        xyz[..., 2] += 0.05 * cols + 0.02 * rows  # tilted belt
+        xyz[::17, ::19] = np.nan
+        plane = ConveyorPlane.fit_empty_belt(xyz)
+        heights = plane.heights(xyz)
+        np.testing.assert_allclose(heights[5:295, 40:360][np.isfinite(heights[5:295, 40:360])], 0, atol=0.01)
+        self.assertAlmostEqual(float(np.nanmedian(heights[:, :20])), 80 / np.sqrt(1 + 0.05**2 + 0.02**2), delta=0.5)
+        busy, _ = scene([(0, 0, 300, 130, 60.0), (0, 130, 300, 130, 30.0), (0, 260, 300, 100, 90.0)])
+        with self.assertRaisesRegex(ValueError, "empty-belt capture"):
+            ConveyorPlane.fit_empty_belt(busy)
+
+    def test_frame_that_does_not_fit_the_empty_belt_is_rejected(self):
+        empty, plane = scene([(0, 0, 300, 20, 70.0)])
+        analyzer = FrameAnalyzer(plane, background_mask(empty, plane), label_detector=MagicMock())
+        self.assertIsNone(empty_belt_mismatch(plane.heights(scene([(50, 50, 80, 80, 40.0)])[0]), empty.shape[:2]))
+        moved, _ = scene([], distance=1030.0)  # camera 30 mm further away: the belt is below the empty-belt plane
+        self.assertIn("below the empty-belt plane", empty_belt_mismatch(plane.heights(moved), empty.shape[:2]))
+        self.assertIn("point cloud is", empty_belt_mismatch(plane.heights(moved[:200]), empty.shape[:2]))
+        frame = MagicMock()
+        frame.point_cloud.return_value.copy_data.return_value = moved
+        with patch.object(analyzer, "_cloud_bgr", return_value=(np.zeros((300, 400, 3), np.uint8), None)), \
+                self.assertRaisesRegex(RuntimeError, "does not match this camera placement"):
+            analyzer.analyze(frame)
+
+    def test_only_top_and_bottom_cut_offs_make_a_parcel_partial(self):
+        xyz, plane = scene([(100, 0, 80, 100, 50.0), (100, 300, 80, 100, 50.0), (0, 150, 60, 100, 40.0),
+                            (220, 0, 80, 100, 30.0)])  # left, right, top, bottom+left
+        partial = []
+        parcels = extract_parcels(xyz, plane, partial=partial)
+        self.assertEqual(sorted(round(p.center_px[0]) for p in parcels), [50, 350])
+        self.assertEqual(sorted(sorted(p.sides) for p in partial), [["bottom", "left"], ["top"]])
+
+    def test_shared_maps_preserve_parcel_measurements_and_material_color(self):
+        xyz, plane = scene([(60, 70, 90, 130, 45.0)])
+        xyz[80, 90] = np.nan
+        image = np.random.default_rng(4).integers(0, 256, (*xyz.shape[:2], 3), dtype=np.uint8)
+        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+        heights = plane.heights(xyz).astype(np.float32)
+        plain = extract_parcels(xyz, plane, image)
+        shared = extract_parcels(xyz, plane, image, heights=heights, color_lab=lab)
+        self.assertEqual(len(plain), 1)
+        signed = lab.astype(int)
+        paper = ((signed[..., 0] >= 204) & (np.abs(signed[..., 1] - 128) <= 12)
+                 & (np.abs(signed[..., 2] - 128) <= 12))
+        for a, b in zip(plain, shared):
+            self.assertEqual(a.to_dict(), b.to_dict())
+            material_color(a, [], image, PixelMapping())
+            material_color(b, [], image, PixelMapping(), color_lab=lab, paper_mask=paper)
+            self.assertEqual(a.to_dict(), b.to_dict())
+
+    def test_box_is_measured_in_mm_and_border_objects_are_ignored(self):
+        xyz, plane = scene([(100, 100, 60, 120, 50.0), (0, 0, 300, 20, 70.0)])  # box + side rail at the edge
+        xyz[120:125, 150:155] = np.nan  # missing points on the box
+        parcels = extract_parcels(xyz, plane)
+        self.assertEqual(len(parcels), 1)
+        parcel = parcels[0]
+        self.assertAlmostEqual(parcel.length_mm, 120, delta=4)
+        self.assertAlmostEqual(parcel.width_mm, 60, delta=4)
+        self.assertAlmostEqual(parcel.area_mm2, 7200, delta=500)
+        self.assertAlmostEqual(parcel.max_height_mm, 50, delta=0.5)
+        self.assertAlmostEqual(parcel.volume_cm3, 360, delta=30)
+        self.assertAlmostEqual(abs(parcel.orientation_deg), 0, delta=2)
+        row, column = parcel.highest_point_px
+        self.assertTrue(parcel.contains_cloud_pixel(row, column))
+
+    def test_parcels_cut_off_by_the_no_data_band_are_partial_not_parcels(self):
+        xyz, plane = scene([(40, 315, 90, 65, 50.0), (70, 50, 80, 150, 40.0), (200, 100, 60, 100, 30.0)])
+        xyz[:30] = np.nan  # the camera's no-data band, deeper on the right
+        xyz[:50, 300:] = np.nan
+        xyz[60:68, 90:140] = np.nan  # a shadow inside the view, touching a whole box
+        partial = []
+        parcels = extract_parcels(xyz, plane, partial=partial)
+        self.assertEqual(len(parcels), 2)
+        self.assertAlmostEqual(parcels[0].length_mm, 150, delta=5)
+        self.assertEqual(len(partial), 1)
+        self.assertEqual(partial[0].sides, ["top"])
+        self.assertEqual(partial[0].to_dict()["bbox_px"][1], 50)
+        self.assertEqual(len(extract_parcels(xyz, plane)), 2)
+
+    def test_slanted_no_data_band_is_named_after_its_side_of_the_view(self):
+        xyz, plane = scene([(40, 100, 100, 200, 50.0)])
+        rows, cols = np.mgrid[:300, :400]
+        xyz[rows < 20 + 0.25 * cols] = np.nan  # top band, deeper towards the right
+        partial = []
+        self.assertEqual(extract_parcels(xyz, plane, partial=partial), [])
+        self.assertEqual([p.sides for p in partial], [["top"]])
+
+    def test_flat_objects_small_objects_and_empty_belt_background_are_not_parcels(self):
+        empty_xyz, plane = scene([(150, 300, 80, 80, 30.0)])  # fixed obstacle, present on the empty belt
+        xyz, _ = scene([(50, 50, 100, 100, 4.0), (200, 60, 30, 30, 40.0)])  # too flat, too small
+        self.assertEqual(extract_parcels(xyz, plane), [])
+        ignore = background_mask(empty_xyz, plane)
+        xyz, _ = scene([(150, 300, 80, 80, 30.0), (50, 50, 100, 100, 40.0)])
+        self.assertEqual(len(extract_parcels(xyz, plane)), 2)
+        parcels = extract_parcels(xyz, plane, ignore_mask=ignore)
+        self.assertEqual(len(parcels), 1)
+        self.assertAlmostEqual(parcels[0].area_mm2, 10000, delta=600)
+
+    def test_red_hue_wraps_around_and_grey_has_no_hue(self):
+        image = np.zeros((10, 20, 3), np.uint8)
+        image[:, :10] = cv2.cvtColor(np.uint8([[[2, 200, 200]]]), cv2.COLOR_HSV2BGR)  # hue 4 deg
+        image[:, 10:] = cv2.cvtColor(np.uint8([[[177, 200, 200]]]), cv2.COLOR_HSV2BGR)  # hue 354 deg
+        hue, saturation, _, colored = get_parcel_hue_saturation(image, np.ones((10, 20), bool))
+        self.assertLess(min(hue, 360 - hue), 10)
+        self.assertGreater(saturation, 150)
+        self.assertEqual(colored, 1.0)
+        grey = np.full((10, 10, 3), 128, np.uint8)
+        hue, saturation, _, colored = get_parcel_hue_saturation(grey, np.ones((10, 10), bool))
+        self.assertIsNone(hue)
+        self.assertEqual((saturation, colored), (0.0, 0.0))
+
+
+class PipelineTests(unittest.TestCase):
+    def test_partial_bounding_box_is_mapped_to_image_coordinates(self):
+        contour = np.array([[[1, 2]], [[5, 2]], [[5, 7]], [[1, 7]]], dtype=np.int32)
+        partial = SimpleNamespace(contour=contour, to_dict=lambda: {"sides": ["top"]})
+        analysis = FrameAnalysis([], [], None, np.zeros((1, 1, 3), np.uint8),
+                                 PixelMapping(row_stride=3, col_stride=2, row_offset=1, col_offset=3),
+                                 partial_parcels=[partial])
+        self.assertEqual(analysis.to_dict()["partial_parcels"], [
+            {"sides": ["top"], "image_bbox_px": [5, 7, 10, 18]}])
+
+    def test_material_color_respects_paper_thresholds(self):
+        lab = np.array([[[204, 140, 128], [204, 141, 128], [203, 128, 128], [204, 128, 115]]], dtype=np.uint8)
+        parcel = Parcel(contour=np.zeros((1, 1, 2), np.int32), mask=np.ones((1, 4), dtype=bool))
+        image = np.zeros_like(lab)
+        material_color(parcel, [], image, PixelMapping(), color_lab=lab)
+        self.assertEqual(parcel.color_lab, [204.0, 128.0, 128.0])
+        material_color(parcel, [], image, PixelMapping(), color_lab=lab, paper_min_l=205)
+        self.assertEqual(parcel.color_lab, [204.0, 134.0, 128.0])
+
+    def test_labels_go_to_the_overlapping_parcel_across_resolutions(self):
+        xyz, plane = scene([(50, 50, 80, 80, 40.0), (50, 250, 80, 80, 40.0)])
+        parcels = sorted(extract_parcels(xyz, plane), key=lambda p: p.center_px[0])
+        mapping = PixelMapping.from_shapes((600, 800), xyz.shape)  # 2D image has twice the resolution
+
+        def label(x, y):
+            mask = np.zeros((600, 800), bool)
+            mask[y : y + 20, x : x + 40] = True
+            return MagicMock(mask=mask)
+
+        on_right, on_left, on_belt = label(560, 160), label(140, 160), label(380, 500)
+        assigned, unassigned = assign_labels(parcels, [on_right, on_left, on_belt], mapping, xyz.shape)
+        self.assertEqual(assigned, [[on_left], [on_right]])
+        self.assertEqual(unassigned, [on_belt])
+
+    def test_capture_loop_hands_each_open_frame_to_the_analysis_hook(self):
+        camera = MagicMock()
+        context = camera.capture_2d_3d.return_value
+        seen = []
+
+        def on_frame(frame, path):
+            self.assertEqual(context.__exit__.call_count, len(seen))  # the current frame is still open
+            seen.append((frame, path))
+
+        with TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
+            args = capture_arguments(["--output-dir", directory, "--count", "2"])
+            capture_loop(camera, MagicMock(), args, on_frame=on_frame)
+        self.assertEqual([frame for frame, _ in seen], [context.__enter__.return_value] * 2)
+        self.assertEqual([path.suffix for _, path in seen], [".zdf", ".zdf"])
+
+    def test_live_mode_captures_through_capture_sequence(self):
+        with TemporaryDirectory() as directory, patch("parcel_pipeline.run", return_value=0) as run, \
+                redirect_stdout(io.StringIO()):
+            empty = Path(directory) / "empty.zdf"
+            empty.touch()
+            self.assertEqual(main(["--output-dir", directory, "--ip", "172.28.60.9", "--empty-conveyor", str(empty)]),
+                             0)
+        args = run.call_args.args[0]
+        self.assertEqual((args.count, str(args.ip)), (1, "172.28.60.9"))
+        self.assertTrue(callable(run.call_args.kwargs["on_frame"]))
+
+    def test_empty_conveyor_folder_uses_newest_zdf(self):
+        with TemporaryDirectory() as directory, patch("parcel_pipeline.run", return_value=0), \
+                patch("parcel_pipeline.ResultWriter") as writer, redirect_stdout(io.StringIO()):
+            folder = Path(directory) / "Empty-Conveyor"
+            folder.mkdir()
+            old, new = folder / "old.zdf", folder / "new.zdf"
+            old.touch()
+            new.touch()
+            import os
+            os.utime(old, (1, 1))
+            with patch("parcel_pipeline.make_analyzer") as make:
+                self.assertEqual(main(["--output-dir", directory, "--empty-conveyor", str(folder)]), 0)
+                writer.call_args.args[0]()
+            make.assert_called_once_with(new, None)
+
+    def test_baseline_capture_end_to_end(self):
+        with TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--input", str(SAMPLE_DIR), "--output-dir", directory,
+                                   "--empty-conveyor", str(EMPTY_DIR)]), 0)
+            results = [json.loads(line) for line in (Path(directory) / "features.jsonl").read_text().splitlines()]
+            self.assertEqual(len(list(Path(directory).glob("*_features.jpg"))), 1)
+        self.assertEqual(len(results), 1)
+        result = results[0]
+        self.assertEqual(result["unassigned_labels"], [])
+        parcels = {tuple(parcel["barcodes"]): parcel for parcel in result["parcels"]}
+        self.assertEqual(set(parcels), {("1085177903",), ("BG1",)})  # side rail is not a parcel
+        dpd, amazon = parcels[("1085177903",)], parcels[("BG1",)]
+        self.assertEqual(len(dpd["labels"]), 2)
+        self.assertLess(min(dpd["hue_deg"], 360 - dpd["hue_deg"]), 20)  # red DPD bag
+        self.assertIsNone(amazon["hue_deg"])  # white Amazon bag
+        self.assertAlmostEqual(amazon["length_mm"], 312, delta=15)
+        self.assertAlmostEqual(amazon["width_mm"], 222, delta=15)
+        self.assertGreater(dpd["max_height_mm"], amazon["max_height_mm"])
+
+
+class ConveyorColorTest(unittest.TestCase):
+    def test_chunked_sampling_matches_original_arithmetic_at_borders_and_nans(self):
+        rows, cols = np.mgrid[:7, :9].astype(np.float32)
+        xyz = np.dstack([cols, rows, np.ones_like(rows)])
+        xyz[1, 2] = np.nan
+        image = np.random.default_rng(8).integers(0, 256, (*rows.shape, 3), dtype=np.uint8)
+        intrinsics = SimpleNamespace(camera_matrix=SimpleNamespace(fx=1, fy=1, cx=0, cy=0),
+                                     distortion=SimpleNamespace(k1=0, k2=0, k3=0, p1=0, p2=0))
+        direction = np.array([0.25, 1.0, 0.0])
+        for shift in (-0.5, 0.0, 0.4, 20.0):
+            valid = ~np.isnan(xyz[..., 2])
+            u, v = project(xyz[valid] - shift * direction, intrinsics)
+            inside_valid = (u >= -0.5) & (u <= 8.5) & (v >= -0.5) & (v <= 6.5)
+            inside = np.zeros(rows.shape, bool)
+            inside[valid] = inside_valid
+            expected = image.copy()
+            expected[inside] = sample_bilinear(image.astype(np.float32), np.clip(u[inside_valid], 0, 8),
+                                               np.clip(v[inside_valid], 0, 6))
+            for chunk in (1, 4, 4096):
+                actual, mask = resample_colors(xyz, image, shift, direction, intrinsics, chunk_size=chunk)
+                np.testing.assert_array_equal(actual, expected)
+                np.testing.assert_array_equal(mask, inside)
+        colors, inside = resample_colors(np.full_like(xyz, np.nan), image, 1, direction, intrinsics)
+        np.testing.assert_array_equal(colors, image)
+        self.assertFalse(inside.any())
+        with self.assertRaisesRegex(ValueError, "positive"):
+            resample_colors(xyz, image, 1, direction, intrinsics, chunk_size=0)
+
+    def test_speed_zero_leaves_colors_unchanged(self):
+        bgr = np.zeros((4, 4, 3), np.uint8)
+        colors, info = corrected_cloud_bgr(None, 0, None, bgr)
+        self.assertIs(colors, bgr)
+        self.assertFalse(info["applied"])
+
+    def test_points_sample_the_color_where_they_were_before_the_shift(self):
+        # Pinhole camera 1 m above a flat belt: pixel (row, col) sees the point (col - 20, row - 20, 1000) mm.
+        rows, cols = np.mgrid[:40, :40].astype(np.float32)
+        xyz = np.dstack([cols - 20, rows - 20, np.full_like(rows, 1000)])
+        xyz[0, 0] = np.nan
+        image = np.repeat(rows.astype(np.uint8)[:, :, None], 3, axis=2)  # color = row index
+        intrinsics = SimpleNamespace(camera_matrix=SimpleNamespace(fx=1000, fy=1000, cx=20, cy=20),
+                                     distortion=SimpleNamespace(k1=0, k2=0, k3=0, p1=0, p2=0))
+        colors, inside = resample_colors(xyz, image, 5.0, np.array([0.0, 1.0, 0.0]), intrinsics)
+        np.testing.assert_array_equal(colors[10:, :, 0], rows[10:] - 5)  # 5 mm = 5 px back up the image
+        np.testing.assert_array_equal(colors[:4, :, 0], rows[:4])  # shifted outside the image: original color
+        self.assertFalse(inside[0, 0])
+        self.assertEqual(int(inside.sum()), 40 * 35)
+
+
+class PerformanceControlsTest(unittest.TestCase):
+    def test_workers_are_bounded_and_results_keep_input_order(self):
+        active, peak, cancelled = set(), [], []
+
+        class Future:
+            def __init__(self, path):
+                self.path = path
+
+            def result(self):
+                active.remove(self.path)
+                if self.path == "bad":
+                    raise RuntimeError("frame failed")
+                return self.path
+
+            def cancel(self):
+                cancelled.append(self.path)
+
+        saved_images = {}
+
+        def submit(fn, path, save_image):
+            active.add(path)
+            peak.append(len(active))
+            saved_images[path] = save_image
+            return Future(path)
+
+        executor = MagicMock()
+        executor.__enter__.return_value.submit.side_effect = submit
+        with patch("parcel_pipeline.ProcessPoolExecutor", return_value=executor):
+            self.assertEqual(list(saved_frame_results(["a", "b", "c", "d"], 2, None, None, True, False, False,
+                                                      image_every=3)),
+                             ["a", "b", "c", "d"])
+            self.assertLessEqual(max(peak), 2)
+            self.assertEqual(saved_images, {"a": True, "b": False, "c": False, "d": True})
+            with self.assertRaisesRegex(RuntimeError, "frame failed"):
+                list(saved_frame_results(["bad", "pending", "not submitted"], 2, None, None, True, False, False))
+        self.assertEqual(cancelled, ["pending"])
+        self.assertNotIn("not submitted", active)
+        self.assertEqual(executor.__exit__.call_count, 2)
+
+    def test_worker_releases_scanner_before_application(self):
+        events = []
+        application, analyzer = MagicMock(), MagicMock()
+        application.__exit__.side_effect = lambda *args: events.append("application")
+        analyzer.release.side_effect = lambda: events.append("scanner")
+        with patch("zivid.Application", return_value=application), \
+                patch("parcel_pipeline.make_analyzer", return_value=analyzer), \
+                patch("parcel_pipeline._saved_analyzer", None), patch("parcel_pipeline.Finalize") as finalize:
+            _init_saved_worker(None, None, True, False, False)
+            self.assertEqual(events, [])
+            finalize.call_args.args[1]()
+        self.assertEqual(events, ["scanner", "application"])
+
+    def test_image_every_saves_first_and_every_nth_annotation_but_all_features(self):
+        analysis = MagicMock()
+        analysis.to_dict.return_value = {"parcels": []}
+        analyzer = MagicMock()
+        analyzer.analyze.return_value = analysis
+        with TemporaryDirectory() as folder, redirect_stdout(io.StringIO()), \
+                patch("parcel_pipeline.describe", return_value="ok"), \
+                patch("parcel_pipeline.draw_analysis", return_value=np.zeros((4, 4, 3), np.uint8)):
+            root = Path(folder)
+            writer = ResultWriter(lambda: analyzer, root / "features.jsonl", root / "images", image_every=3)
+            for index in range(5):
+                writer(MagicMock(), Path(f"frame{index}.zdf"))
+            images = sorted(path.name for path in (root / "images").iterdir())
+            records = (root / "features.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(images, ["frame0_features.jpg", "frame3_features.jpg"])
+        self.assertEqual(len(records), 5)
+
+    def test_invalid_worker_options_fail_before_starting_processes(self):
+        with redirect_stdout(io.StringIO()), patch("sys.stderr", new=io.StringIO()):
+            for argv in (["--workers", "0"], ["--workers", "2"], ["--image-every", "0"], []):
+                with self.assertRaises(SystemExit):
+                    parse_arguments(argv if not argv else [*argv, "--empty-conveyor", "empty.zdf"])
+
+    def test_stage_timings_are_opt_in_and_count_calls(self):
+        disabled = StageTimings()
+        with disabled.measure("stage"):
+            pass
+        self.assertEqual(disabled.summary(), {})
+        enabled = StageTimings(True)
+        with patch("parcel_pipeline.perf_counter", side_effect=[1.0, 1.25, 2.0, 2.75]):
+            for _ in range(2):
+                with enabled.measure("stage"):
+                    pass
+        self.assertEqual(enabled.summary()["stage"]["count"], 2)
+        self.assertEqual(enabled.summary()["stage"]["total_s"], 1.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,79 @@
+
+def applyTransform(frame, transformationMatrixFilepath):
+    transformationMatrix = np.array(zivid.Matrix4x4(transformationMatrixFilepath), dtype=np.float32)
+    pointCloud = frame.point_cloud()
+    pointCloud.transform(transformationMatrix)
+
+def correctConveyorColors(frame, delay2D3DInS, conveyorSpeedInmmPerS):
+    pointCloud = frame.point_cloud()
+    xyz = pointCloud.copy_data("xyz")
+    rgba = pointCloud.copy_data("rgba_srgb")
+
+    # Create 2D depth map (Z values in mm)
+    depthMap = xyz[:, :, 2].astype(np.float32)
+
+    # Get camera intrinsics
+    intrinsics = estimate_intrinsics(frame)
+    matrix = intrinsics.camera_matrix
+    distortion = intrinsics.distortion
+
+    # Calculate conveyor movement in mm
+    shift = conveyorSpeedInmmPerS * delay2D3DInS
+
+    # Keep valid 3D points
+    valid = np.isfinite(xyz[:, :, 2]) & (xyz[:, :, 2] > 0)
+    points = xyz[valid]
+
+    # Shift points backwards along conveyor direction
+    shiftedPoints = points.copy()
+    shiftedPoints[:, 1] += shift
+
+    # Project 3D points into the 2D color image
+    x = shiftedPoints[:, 0] / shiftedPoints[:, 2]
+    y = shiftedPoints[:, 1] / shiftedPoints[:, 2]
+
+    r2 = x**2 + y**2
+
+    radial = (1 + distortion.k1 * r2 + distortion.k2 * r2**2 + distortion.k3 * r2**3)
+
+    xDistorted = (x * radial + 2 * distortion.p1 * x * y + distortion.p2 * (r2 + 2 * x**2))
+    yDistorted = (y * radial + distortion.p1 * (r2 + 2 * y**2)  + 2 * distortion.p2 * x * y)
+
+    u = matrix.fx * xDistorted + matrix.cx
+    v = matrix.fy * yDistorted + matrix.cy
+
+    # Find points inside the color image
+    height, width = rgba.shape[:2]
+
+    inside = (        (u >= 0) & (u < width - 1)        & (v >= 0) & (v < height - 1)    )
+
+    u = u[inside]
+    v = v[inside]
+    points = points[inside]
+
+    # Bilinear color sampling
+    u0 = np.floor(u).astype(int)
+    v0 = np.floor(v).astype(int)
+
+    u1 = u0 + 1
+    v1 = v0 + 1
+
+    wu = (u - u0)[:, None]
+    wv = (v - v0)[:, None]
+
+    image = rgba[:, :, :3].astype(np.float32)
+
+    top = image[v0, u0] * (1 - wu) + image[v0, u1] * wu
+    bottom = image[v1, u0] * (1 - wu) + image[v1, u1] * wu
+
+    colors = np.rint(
+        top * (1 - wv) + bottom * wv
+    ).astype(np.uint8)
+
+    return depthMap, colors
+
+#note at vores 3d image er i float32, ikke uint8, da der godt kan være pakker over 255mm
+def framePreProcessing(frame, transformationMatrixFilepath, delay2D3DInS, conveyorSpeedInmmPerS):
+    applyTransform(frame, transformationMatrixFilepath)
+    img3D, img2D = correctConveyorColors(frame, delay2D3DInS, conveyorSpeedInmmPerS)
+    return img3D, img2D

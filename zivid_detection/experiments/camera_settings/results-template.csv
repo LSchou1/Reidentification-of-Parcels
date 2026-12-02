@@ -1,0 +1,1 @@
+case,condition,settings_file,aperture_f,gain,exposure_us,belt_speed_mm_s,requested_frames,run_order,usable_frames,target_roi,brightness_clipping,visible_noise,edge_label_sharpness,barcode_readability,blur_px,acquisition_median_ms,acquisition_max_ms,capture_median_ms,throttling_max_ms,notes,verdict
