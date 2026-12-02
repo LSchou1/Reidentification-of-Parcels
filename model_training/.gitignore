@@ -39,3 +39,10 @@ models/*
 *.zip
 .env
 .env.*
+
+# Explicitly shared checkpoints (all other weights stay local).
+!/models/yolov8s-obb.pt
+!/models/batch16-best.pt
+!/models/batch24-best.pt
+!/models/checksums.json
+!/models/README.md

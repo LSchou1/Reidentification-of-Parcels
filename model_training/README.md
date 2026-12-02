@@ -5,10 +5,19 @@ This project trains and evaluates **YOLOv8s-OBB** oriented bounding boxes for
 review, a frozen train/validation/test split, training, confidence selection,
 testing, prediction and report figures.
 
-**Git contains code and documentation only.** Images, annotations, frozen datasets,
-weights and experiment results are private local assets and are not uploaded.
-A fresh clone can run the automated tests without those assets. Real training or
-prediction requires the separately supplied assets described in [docs/data.md](docs/data.md).
+**The repository includes all three model checkpoints**: the original pretrained
+YOLOv8s-OBB and the best models from batch 16 and batch 24. See [models](models/README.md).
+Images, annotations, frozen datasets and experiment reports remain private.
+After installation, a fresh clone can predict on your own images without training
+or importing the private dataset:
+
+```sh
+python obb.py predict --config configs/batch16.yaml --source /path/to/images
+python obb.py predict --config configs/batch24.yaml --source /path/to/images
+```
+
+Training and scored validation/test still require the separately supplied annotated
+data described in [docs/data.md](docs/data.md).
 
 ## Install (Python 3.12)
 
@@ -87,7 +96,8 @@ Prediction uses confidence 0.35 in the report configs. It saves images and OBB
 coordinates under the run's `predictions/` directory. Choose a new run name and
 provide `--weights /path/to/best.pt` for subsequent prediction batches.
 Training uses pretrained `models/yolov8s-obb.pt`; prediction normally uses the
-chosen run's trained `best.pt`. The original pretrained model has aerial classes
+chosen run's trained `best.pt`, falling back to the bundled `prediction_weights`
+when that local experiment is absent. The original pretrained model has aerial classes
 and cannot meaningfully detect our three classes before fine-tuning.
 
 See [the workflow guide](docs/obb_workflow.md) for annotation editing, interrupted
@@ -104,7 +114,7 @@ analysis/matlab/           MATLAB source; no saved figures or private data
 scripts/                   Local asset import and Git privacy check
 tests/                     Synthetic-data Python tests and JavaScript editor tests
 data/                      Local images, annotations, frozen datasets and results
-models/                    Local pretrained weights
+models/                    Published pretrained and batch 16/24 checkpoints
 ```
 
 The original data/output layout is retained so existing reports and the external

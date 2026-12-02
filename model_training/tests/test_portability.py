@@ -109,3 +109,14 @@ def test_importer_refuses_overwriting_existing_assets(tmp_path):
     with pytest.raises(ValueError, match='Refusing to overwrite'):
         import_assets(source, target)
     assert weight.read_bytes() == b'keep'
+
+
+@pytest.mark.parametrize('batch', [16, 24])
+def test_fresh_clone_prediction_uses_bundled_checkpoint(tmp_path, monkeypatch, batch):
+    monkeypatch.setattr('sys.argv', ['obb.py', 'predict', '--config', str(obb.ROOT / f'configs/batch{batch}.yaml'),
+                                    '--data-root', str(tmp_path), '--source', str(tmp_path)])
+    calls = []
+    monkeypatch.setattr(obb.subprocess, 'run', lambda command, **kw: calls.append(command) or SimpleNamespace(returncode=0))
+    obb.main()
+    command = calls[0]
+    assert Path(command[command.index('--weights') + 1]) == obb.ROOT / f'models/batch{batch}-best.pt'

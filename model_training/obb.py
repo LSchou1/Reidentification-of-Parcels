@@ -174,6 +174,9 @@ def main():
         if args.source is None and len(batches) != 1:
             parser.error("For prediction, select one batch in obb.yaml.")
         weights = asset_root / config["weights"] if args.pretrained else model
+        # A local experiment checkpoint takes priority; a fresh clone uses the published model.
+        if not args.pretrained and not model.is_file() and config.get("prediction_weights"):
+            weights = ROOT / config["prediction_weights"]
         weights = args.weights.resolve() if args.weights else weights
         if args.pretrained:
             print("The pretrained OBB model uses aerial-image classes, not our three classes.", flush=True)

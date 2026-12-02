@@ -1,0 +1,17 @@
+{
+  "yolov8s-obb.pt": {
+    "sha256": "9e2827cf8a8182c1f68f7e01f5f6ce8601b7c92f497ede923ffbb567e772b819",
+    "bytes": 23267238,
+    "training_run": null
+  },
+  "batch16-best.pt": {
+    "sha256": "064e6cd5a4c42715de0753313949c77d6bd342f58e0ab610f46aeb90729dc561",
+    "bytes": 24518931,
+    "training_run": "obb_original_e50_b16_20261126"
+  },
+  "batch24-best.pt": {
+    "sha256": "9ffcc616f246e4cbdb4d63f13bd13df5b2193485b335681f5022ab94851cbe95",
+    "bytes": 23582163,
+    "training_run": "obb_50epo_24batch"
+  }
+}
