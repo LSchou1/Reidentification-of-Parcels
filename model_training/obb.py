@@ -21,7 +21,7 @@ def main():
     parser.add_argument("--pretrained", action="store_true", help="Predict with the original OBB model")
     parser.add_argument("--against", help="Other run name for a test comparison")
     parser.add_argument("--config", type=Path, help="Configuration file (default: obb.yaml)")
-    parser.add_argument("--data-root", type=Path, help="Folder containing data/ and models/ (default: repository)")
+    parser.add_argument("--data-root", type=Path, help="Folder containing data/ and models/ (default: model_training folder)")
     parser.add_argument("--run-name", help="Override experiment name without editing YAML")
     parser.add_argument("--device", help="cpu, mps, CUDA index such as 0, or auto")
     parser.add_argument("--source", type=Path, help="Prediction image or directory")

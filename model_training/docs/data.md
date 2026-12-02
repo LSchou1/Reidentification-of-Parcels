@@ -3,7 +3,7 @@
 No dataset, annotations, checkpoints, ZIP bundles or generated reports are shipped
 in Git. Get the private assets separately from the project owner. Existing owners
 can keep their asset folders where they are and pass `--data-root PATH`.
-Paths below are relative to that asset root (by default the repository root):
+Paths below are relative to that asset root (by default the `model_training/` root):
 
 ```text
 models/yolov8s-obb.pt

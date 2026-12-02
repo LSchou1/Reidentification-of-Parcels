@@ -4,9 +4,15 @@ import subprocess
 
 
 def main():
-    paths = subprocess.check_output(['git', 'ls-files', '-z']).decode().split('\0')
+    paths = subprocess.check_output(['git', 'ls-files', '--full-name', '-z']).decode().split('\0')
     forbidden = []
     for name in filter(None, paths):
+        path = PurePosixPath(name)
+        if path.parts[0] != 'model_training':
+            if path.parts[0] in {'data', 'models', 'weights', 'exports', 'outputs', 'tmp', '.venv'}:
+                forbidden.append(name)
+            continue
+        name = path.relative_to('model_training').as_posix()
         path = PurePosixPath(name)
         private = path.parts[0] in {'data', 'models', 'weights', 'exports', 'outputs', 'tmp', '.venv'}
         placeholder = name in {'data/README.md', 'data/raw/.gitkeep', 'data/annotated/.gitkeep',

@@ -1,0 +1,130 @@
+# Parcel, label and barcode detection with YOLO OBB
+
+This project trains and evaluates **YOLOv8s-OBB** oriented bounding boxes for
+`barcode`, `label` and `parcel`. One command-line workflow covers annotation
+review, a frozen train/validation/test split, training, confidence selection,
+testing, prediction and report figures.
+
+**Git contains code and documentation only.** Images, annotations, frozen datasets,
+weights and experiment results are private local assets and are not uploaded.
+A fresh clone can run the automated tests without those assets. Real training or
+prediction requires the separately supplied assets described in [docs/data.md](docs/data.md).
+
+## Install (Python 3.12)
+
+```sh
+git clone https://github.com/LSchou1/Reidentification-of-Parcels.git
+cd Reidentification-of-Parcels/model_training
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+On Windows PowerShell, use `py -3.12 -m venv .venv` and
+`.venv\Scripts\Activate.ps1`; alternatively call `.venv\Scripts\python.exe`
+directly for every `python` command. Run commands from the `model_training/` folder.
+For NVIDIA CUDA, install the matching PyTorch 2.8.0 / torchvision 0.23.0 build
+for your GPU before installing requirements. CPU and Apple MPS use the standard
+installation above. `--device auto` selects CUDA, then MPS, then CPU;
+`--device cpu`, `--device mps` or `--device 0` overrides it.
+
+## Supply private assets
+
+Copy a separately shared project asset folder using:
+
+```sh
+python scripts/import_assets.py --from /path/to/private/project --include-results
+python obb.py check
+```
+
+The importer verifies copies and refuses to replace different existing files.
+`--include-results` also imports existing frozen splits, checkpoints and reports;
+omit it for a new experiment from raw photos and annotations. Nothing is downloaded
+or uploaded. Alternatively use `--data-root /path/to/private/project` on every
+`obb.py` command; the asset folder must contain `data/` and `models/`.
+Do not put private assets in `src/`, `docs/` or another tracked folder.
+
+## Train a new experiment
+
+Edit `obb.yaml`: batches, classes, dataset name and training settings. The default
+is 50 epochs, batch 16 and patience 15. Use a smaller batch if GPU memory is limited.
+Give each experiment a new `run_name`; existing results are never overwritten.
+
+```sh
+python obb.py check
+python obb.py split
+python obb.py train --run-name my_experiment
+```
+
+Run `split` **once** for a new dataset. Skip it when reusing an existing frozen
+split. `train` trains, selects confidence on validation using `best.pt`, then tests
+with that exact model and saved confidence. Read the report in
+`data/output/obb/my_experiment/test/index.html`.
+The split seed (42) and training seed (0) are separate settings. Device and library
+versions can affect results; this is not a guarantee of identical scores on another GPU.
+
+## Use the report experiments
+
+`configs/batch16.yaml` and `configs/batch24.yaml` identify the existing report runs.
+They preserve their epochs, batch and patience settings. To train a fresh repeat,
+use `--run-name repeat_batch16` so the historical results remain untouched.
+
+```sh
+# Regenerate mAP, box loss and classification loss plots from existing CSV files.
+python obb.py analyze --config configs/batch16.yaml --against obb_50epo_24batch
+
+# Complete test evaluation only if that run's test/ folder does not already exist.
+python obb.py test --config configs/batch16.yaml
+
+# Compare completed test reports from the same frozen dataset.
+python obb.py compare --config configs/batch16.yaml --against obb_50epo_24batch
+
+# Predict without any manual annotations.
+python obb.py predict --config configs/batch16.yaml --source /path/to/images
+```
+
+Prediction uses confidence 0.35 in the report configs. It saves images and OBB
+coordinates under the run's `predictions/` directory. Choose a new run name and
+provide `--weights /path/to/best.pt` for subsequent prediction batches.
+Training uses pretrained `models/yolov8s-obb.pt`; prediction normally uses the
+chosen run's trained `best.pt`. The original pretrained model has aerial classes
+and cannot meaningfully detect our three classes before fine-tuning.
+
+See [the workflow guide](docs/obb_workflow.md) for annotation editing, interrupted
+runs and metrics, and [analysis](docs/analysis.md) for Python and MATLAB plots.
+
+## Repository layout
+
+```text
+obb.py / obb.yaml           Main commands and default configuration
+configs/                   Batch 16 and batch 24 report configurations
+src/obb_*.py                Dataset, training, evaluation, gallery and curve analysis
+src/obb_editor.js           Browser annotation editor
+analysis/matlab/           MATLAB source; no saved figures or private data
+scripts/                   Local asset import and Git privacy check
+tests/                     Synthetic-data Python tests and JavaScript editor tests
+data/                      Local images, annotations, frozen datasets and results
+models/                    Local pretrained weights
+```
+
+The original data/output layout is retained so existing reports and the external
+MATLAB Live Script keep working. `tmp/`, `.venv/` and `exports/` are local and ignored.
+Python dependencies are installed normally; no code is loaded from `tmp/`.
+
+## Development and pre-push checks
+
+```sh
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+node tests/test_obb_editor.js
+python scripts/check_repository.py
+git diff --cached --stat
+```
+
+Node.js 22 is only needed for editor tests. MATLAB is optional. The commands above use synthetic images and need no private dataset.
+There is no active GitHub Actions workflow: the shared repository root is kept
+to README and team module folders. Run these checks locally before pushing. Real-model smoke-test instructions
+are in [docs/verification.md](docs/verification.md).
+
+The source-only snapshot before cleanup is branch `backup/pre-cleanup-20261202`.
+[Migration notes](docs/migration.md) explain the removed legacy code and preserved assets.

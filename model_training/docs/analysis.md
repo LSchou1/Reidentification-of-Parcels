@@ -27,7 +27,7 @@ It compares batch 16 and 24, selects the best validation mAP50–95, shows box a
 classification loss together, and keeps angle/DFL loss in a separate figure.
 It also reads the selected model's saved validation confidence/IoU curves.
 
-The default asset location is the repository. For data outside it, run in MATLAB:
+The default asset location is the `model_training/` folder. For data outside it, run in MATLAB:
 
 ```matlab
 setenv('OBB_DATA_ROOT', '/path/to/private/project');

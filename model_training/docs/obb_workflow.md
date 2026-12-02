@@ -2,8 +2,7 @@
 
 Use `python obb.py --help`. Commands accept `--config FILE`, `--data-root FOLDER`,
 `--run-name NAME` and `--device auto|cpu|mps|0`. Relative asset paths in YAML are
-relative to the asset root, not to the config file. Defaults are the repository's
-`obb.yaml` and the repository itself.
+relative to the asset root, not to the config file. Defaults are `model_training/obb.yaml` and the `model_training/` folder.
 
 ## Annotation review
 

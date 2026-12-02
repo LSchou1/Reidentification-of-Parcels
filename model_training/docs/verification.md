@@ -18,9 +18,9 @@
   results successfully and created seven figures. It selected the same epoch/model and
   the saved validation confidence 0.35.
 
-The local execution checks were performed on macOS/Apple Silicon. Windows/Linux CI
-is configured, but a successful local Mac check alone does not establish that the
-other platforms have passed. Full 50-epoch experiments were not repeated during
+The local execution checks were performed on macOS/Apple Silicon. Windows and Linux execution has not been verified here. A successful local Mac
+check alone does not establish that the other platforms have passed. No root-level
+GitHub Actions workflow is installed, to respect the shared repository layout. Full 50-epoch experiments were not repeated during
 cleanup, and the historical batch-16 test report was not created or altered.
 
 ## Repeat checks

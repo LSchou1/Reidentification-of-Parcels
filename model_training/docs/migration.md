@@ -36,3 +36,7 @@ The default config starts a new batch-16 experiment. Historical configs remain
 available in `configs/`; do not overwrite their run names when repeating training.
 MATLAB source is now inside the repository and Python can produce the main report
 curves without MATLAB. Data import is local only; no public data hosting is added.
+
+All maintained source is under `model_training/`. The repository root contains
+only this module and the shared README. Private assets can remain outside the
+module using `--data-root`; MATLAB uses `OBB_DATA_ROOT` for the same purpose.
