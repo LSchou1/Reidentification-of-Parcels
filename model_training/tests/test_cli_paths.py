@@ -100,3 +100,32 @@ def test_import_private_data_without_a_models_folder(tmp_path):
     for batch in BATCHES:
         assert (target / 'data/raw' / batch / 'image.png').read_bytes() == b'image'
         assert (target / 'data/annotated' / batch / 'obb/annotations.json').read_text() == '{}'
+
+
+@pytest.mark.parametrize('field', ['run_name', 'dataset_name', 'batches'])
+@pytest.mark.parametrize('invalid', ['', '.', '..', '../report', '/absolute'])
+def test_invalid_folder_names_stop_before_running_a_stage(tmp_path, monkeypatch, field, invalid):
+    config = yaml.safe_load((obb.ROOT / 'obb.yaml').read_text())
+    config[field] = [invalid] if field == 'batches' else invalid
+    path = tmp_path / 'config.yaml'
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(SystemExit) as exc:
+        invoke(monkeypatch, ['train', '--config', str(path), '--data-root', str(tmp_path)])
+    assert exc.value.code == 2
+    assert not (tmp_path / 'data').exists()
+
+
+def test_compare_reports_keeps_metrics_and_handles_empty_classes(tmp_path, monkeypatch):
+    report = {'split': 'test', 'provenance': {'dataset_sha256': 'same-dataset'},
+              'iou': 0.5, 'confidence': 0.35,
+              'classes': {'parcel': {'tp': 3, 'fp': 1, 'fn': 2},
+                          'barcode': {'tp': 0, 'fp': 0, 'fn': 0}}}
+    for name in ('first', 'second'):
+        folder = tmp_path / 'data/output/obb' / name / 'test'
+        folder.mkdir(parents=True)
+        (folder / 'analysis.json').write_text(json.dumps(report))
+    invoke(monkeypatch, ['compare', '--run-name', 'first', '--against', 'second',
+                        '--data-root', str(tmp_path)])
+    html = (tmp_path / 'data/output/obb/first/comparison_second/index.html').read_text()
+    assert '<td>0.750</td><td>0.600</td><td>0.667</td>' in html
+    assert '<td>0.000</td><td>0.000</td><td>0.000</td>' in html

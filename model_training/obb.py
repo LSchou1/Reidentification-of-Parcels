@@ -35,7 +35,8 @@ def prediction_directory(run_output, pretrained=False):
     return run_output / group / f"{timestamp}_{uuid4().hex[:8]}"
 
 
-def main():
+def parse_arguments():
+    """Read CLI options and reject combinations before touching project files."""
     parser = argparse.ArgumentParser(description="Rotated-box review, training and analysis")
     parser.add_argument("command", choices=["gallery", "split", "train", "validate", "test", "predict", "compare", "check", "analyze"],
                         help="train runs training, confidence selection on validation, then test")
@@ -67,6 +68,16 @@ def main():
         parser.error("--pretrained is only available for predict and cannot be combined with --weights.")
     if args.dataset is not None and args.command not in ("split", "train", "validate", "test", "check"):
         parser.error("--dataset is only available for split, train, validate, test and check.")
+    return parser, args
+
+
+def simple_folder_name(value):
+    """Accept one folder name, never a path or a parent-directory reference."""
+    return isinstance(value, str) and bool(value) and value not in (".", "..") and Path(value).name == value
+
+
+def main():
+    parser, args = parse_arguments()
     config = yaml.safe_load((args.config or ROOT / "obb.yaml").read_text(encoding="utf-8"))
     asset_root = (args.data_root or ROOT).resolve()
     if args.run_name:
@@ -75,15 +86,15 @@ def main():
         config["device"] = args.device
     batches, classes = config["batches"], config["classes"]
     if not batches or len(set(batches)) != len(batches) or any(
-            not isinstance(b, str) or not b or Path(b).name != b or b in (".", "..") for b in batches):
+            not simple_folder_name(b) for b in batches):
         parser.error("Choose one or more different batch folder names in obb.yaml.")
     if not classes or len(set(classes)) != len(classes) or set(classes) - {"barcode", "label", "parcel"}:
         parser.error("Choose any non-empty subset of barcode, label and parcel in obb.yaml.")
     run = config["run_name"]
-    if not isinstance(run, str) or not run or Path(run).name != run or run in (".", ".."):
+    if not simple_folder_name(run):
         parser.error("run_name must be a simple folder name.")
     dataset_name = config["dataset_name"]
-    if not isinstance(dataset_name, str) or not dataset_name or Path(dataset_name).name != dataset_name or dataset_name in (".", ".."):
+    if not simple_folder_name(dataset_name):
         parser.error("dataset_name must be a simple folder name.")
     data = args.dataset.resolve() if args.dataset else asset_root / "data/output/obb/datasets" / dataset_name
     output = asset_root / "data/output/obb" / run
@@ -98,7 +109,7 @@ def main():
         from src.obb_analysis import analyze_runs
         runs = [output]
         if args.against:
-            if Path(args.against).name != args.against or args.against in (".", ".."):
+            if not simple_folder_name(args.against):
                 parser.error("--against must be a simple run name")
             runs.append(output.parent / args.against)
         analyze_runs(runs, output / "analysis")
@@ -135,8 +146,9 @@ def main():
         return
 
     if args.command == "compare":
+        from src.obb_evaluation import scores
         other = args.against
-        if not other or Path(other).name != other or other in (".", "..") or other == run:
+        if not simple_folder_name(other) or other == run:
             parser.error("Use compare --against OTHER_RUN with a different simple run name.")
         reports = [json.loads((asset_root / "data/output/obb" / name / "test/analysis.json").read_text(encoding="utf-8"))
                    for name in (run, other)]
@@ -149,10 +161,8 @@ def main():
         for name, report in zip((run, other), reports):
             for cls, values in report["classes"].items():
                 tp, fp, fn = (values[k] for k in ("tp", "fp", "fn"))
-                precision = tp / (tp + fp) if tp + fp else 0
-                recall = tp / (tp + fn) if tp + fn else 0
-                f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0
-                rows.append(f"<tr><td>{html.escape(name)}</td><td>{html.escape(cls)}</td><td>{report['confidence']:.3f}</td><td>{tp}</td><td>{fp}</td><td>{fn}</td><td>{precision:.3f}</td><td>{recall:.3f}</td><td>{f1:.3f}</td></tr>")
+                metrics = scores(tp, fp, fn)
+                rows.append(f"<tr><td>{html.escape(name)}</td><td>{html.escape(cls)}</td><td>{report['confidence']:.3f}</td><td>{tp}</td><td>{fp}</td><td>{fn}</td><td>{metrics['precision']:.3f}</td><td>{metrics['recall']:.3f}</td><td>{metrics['f1']:.3f}</td></tr>")
         target = output / f"comparison_{other}" / "index.html"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text('<!doctype html><meta charset="utf-8"><title>OBB model comparison</title>'
