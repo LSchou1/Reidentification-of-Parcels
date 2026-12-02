@@ -1,15 +1,38 @@
 """Start the rotated-box workflow: edit obb.yaml, then run python obb.py --help."""
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import html
 import json
 from pathlib import Path
 import subprocess
 import sys
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent
 
 import yaml
+
+
+def resolve_weights(config, run_output, *, explicit=None, initialization=False):
+    """Model config paths belong to the module, independently of private data paths."""
+    if explicit is not None:
+        return Path(explicit).resolve()
+    if initialization:
+        return (ROOT / config["weights"]).resolve()
+    checkpoint = run_output / "training/weights/best.pt"
+    if checkpoint.is_file():
+        return checkpoint
+    if config.get("trained_weights"):
+        return (ROOT / config["trained_weights"]).resolve()
+    return checkpoint
+
+
+def prediction_directory(run_output, pretrained=False):
+    """Use a new child directory for every prediction, preserving earlier output."""
+    group = "pretrained_predictions" if pretrained else "predictions"
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    return run_output / group / f"{timestamp}_{uuid4().hex[:8]}"
 
 
 def main():
@@ -21,14 +44,29 @@ def main():
     parser.add_argument("--pretrained", action="store_true", help="Predict with the original OBB model")
     parser.add_argument("--against", help="Other run name for a test comparison")
     parser.add_argument("--config", type=Path, help="Configuration file (default: obb.yaml)")
-    parser.add_argument("--data-root", type=Path, help="Folder containing data/ and models/ (default: model_training folder)")
+    parser.add_argument("--data-root", type=Path, help="Folder containing private data/ and experiment outputs; does not change model paths")
     parser.add_argument("--run-name", help="Override experiment name without editing YAML")
     parser.add_argument("--device", help="cpu, mps, CUDA index such as 0, or auto")
     parser.add_argument("--source", type=Path, help="Prediction image or directory")
-    parser.add_argument("--weights", type=Path, help="Override prediction weights")
+    parser.add_argument("--weights", type=Path, help="Checkpoint for prediction/validation/test, or initialization for training")
+    parser.add_argument("--dataset", type=Path, help="Frozen dataset folder; overrides the configured dataset location")
+    parser.add_argument("--output", type=Path, help="New output folder for predict/validate/test; existing folders are protected")
+    parser.add_argument("--threshold-from", type=Path, help="Test: validation analysis.json for these exact weights and dataset")
     args = parser.parse_args()
     if args.select_confidence and args.command != "validate":
         parser.error("Use --select-confidence with validate.")
+    if args.output is not None and args.command not in ("predict", "validate", "test"):
+        parser.error("--output is only available for predict, validate and test.")
+    if args.output is not None and args.output.exists():
+        parser.error(f"Output already exists; choose a new folder: {args.output}")
+    if args.threshold_from is not None and args.command != "test":
+        parser.error("--threshold-from is only available for test.")
+    if args.weights is not None and args.command not in ("predict", "train", "validate", "test"):
+        parser.error("--weights is only available for train, predict, validate and test.")
+    if args.pretrained and (args.command != "predict" or args.weights is not None):
+        parser.error("--pretrained is only available for predict and cannot be combined with --weights.")
+    if args.dataset is not None and args.command not in ("split", "train", "validate", "test", "check"):
+        parser.error("--dataset is only available for split, train, validate, test and check.")
     config = yaml.safe_load((args.config or ROOT / "obb.yaml").read_text(encoding="utf-8"))
     asset_root = (args.data_root or ROOT).resolve()
     if args.run_name:
@@ -47,9 +85,12 @@ def main():
     dataset_name = config["dataset_name"]
     if not isinstance(dataset_name, str) or not dataset_name or Path(dataset_name).name != dataset_name or dataset_name in (".", ".."):
         parser.error("dataset_name must be a simple folder name.")
-    data = asset_root / "data/output/obb/datasets" / dataset_name
+    data = args.dataset.resolve() if args.dataset else asset_root / "data/output/obb/datasets" / dataset_name
     output = asset_root / "data/output/obb" / run
-    model = output / "training/weights/best.pt"
+    initialization = resolve_weights(config, output, initialization=True,
+                                     explicit=args.weights if args.command == "train" else None)
+    model = (output / "training/weights/best.pt" if args.command == "train"
+             else resolve_weights(config, output, explicit=args.weights))
     source = lambda batch: asset_root / "data/raw" / batch
     annotations = lambda batch: asset_root / "data/annotated" / batch / "obb/annotations.json"
 
@@ -65,8 +106,12 @@ def main():
 
     if args.command == "check":
         from src.obb_workflow import read_samples, verify_dataset
+        if args.dataset is not None:
+            verify_dataset(data)
+            print(f"Frozen dataset verified: {data}")
+            return
         missing = [p for batch in batches for p in (source(batch), annotations(batch)) if not p.exists()]
-        weight_file = asset_root / config["weights"]
+        weight_file = initialization
         if not weight_file.is_file():
             missing.append(weight_file)
         if missing:
@@ -120,11 +165,18 @@ def main():
     if args.command in ("train", "validate", "test") and (data / "split.json").is_file():
         split_info = json.loads((data / "split.json").read_text(encoding="utf-8"))
         from src.obb_workflow import source_identity
-        expected_sources = [{"batch": batch,
-                             "annotation_sha256": hashlib.sha256(annotations(batch).read_bytes()).hexdigest()}
-                            for batch in batches]
-        if [source_identity(item) for item in split_info.get("sources", [])] != expected_sources or split_info.get("classes") != classes:
-            raise ValueError("Batches, classes or annotations changed after splitting. Choose a new dataset_name and split again.")
+        sources = [source_identity(item) for item in split_info.get("sources", [])]
+        if [item["batch"] for item in sources] != batches or split_info.get("classes") != classes:
+            raise ValueError("Batches or classes changed after splitting. Choose a matching configuration or a new dataset_name.")
+        for batch, saved in zip(batches, sources):
+            master = annotations(batch)
+            # Evaluation can use only a frozen dataset with its labels; source JSON is optional.
+            if not master.is_file() and args.command != "train":
+                continue
+            if not master.is_file():
+                raise ValueError(f"Training source annotations not found: {master}")
+            if hashlib.sha256(master.read_bytes()).hexdigest() != saved["annotation_sha256"]:
+                raise ValueError("Annotations changed after splitting. Choose a new dataset_name and split again.")
 
     def run_stage(stage, arguments):
         command = [sys.executable, "-m", "src.obb_workflow", stage, *arguments]
@@ -135,7 +187,8 @@ def main():
             raise SystemExit(result.returncode)
 
     def evaluate(stage, select_confidence=False):
-        arguments = ["--weights", str(model), "--dataset", str(data), "--output", str(output / stage)]
+        destination = args.output.resolve() if args.output else output / stage
+        arguments = ["--weights", str(model), "--dataset", str(data), "--output", str(destination)]
         if stage == "val":
             confidence = config["confidence"] if args.confidence is None else args.confidence
             arguments += ["--confidence", str(confidence), "--iou", str(config["iou"])]
@@ -143,7 +196,7 @@ def main():
                 arguments.append("--select-confidence")
         else:
             # The test stage checks the weights and split before reading the saved thresholds.
-            arguments += ["--threshold-from", str(output / "val/analysis.json")]
+            arguments += ["--threshold-from", str(args.threshold_from.resolve() if args.threshold_from else output / "val/analysis.json")]
         run_stage(stage, arguments)
 
     if args.command == "split":
@@ -158,7 +211,7 @@ def main():
             if (output / stage).exists():
                 parser.error(f"Results already exist in {output / stage}. Choose a new run_name in obb.yaml.")
         train = config["training"]
-        run_stage("train", ["--weights", str(asset_root / config["weights"]), "--dataset", str(data),
+        run_stage("train", ["--weights", str(initialization), "--dataset", str(data),
                             "--output", str(output / "training"), "--epochs", str(train["epochs"]),
                             "--batch", str(train["batch"]), "--patience", str(train["patience"]),
                             "--seed", str(train.get("seed", 0)), "--workers", str(train.get("workers", 0))])
@@ -173,16 +226,13 @@ def main():
     else:
         if args.source is None and len(batches) != 1:
             parser.error("For prediction, select one batch in obb.yaml.")
-        weights = asset_root / config["weights"] if args.pretrained else model
-        # A local experiment checkpoint takes priority; a fresh clone uses the published model.
-        if not args.pretrained and not model.is_file() and config.get("prediction_weights"):
-            weights = ROOT / config["prediction_weights"]
-        weights = args.weights.resolve() if args.weights else weights
+        weights = resolve_weights(config, output, explicit=args.weights, initialization=args.pretrained)
+        destination = args.output.resolve() if args.output else prediction_directory(output, args.pretrained)
         if args.pretrained:
             print("The pretrained OBB model uses aerial-image classes, not our three classes.", flush=True)
         confidence = config["confidence"] if args.confidence is None else args.confidence
         run_stage("predict", ["--weights", str(weights), "--source", str(args.source.resolve() if args.source else source(batches[0])),
-                              "--output", str(output / ("pretrained_predictions" if args.pretrained else "predictions")),
+                              "--output", str(destination),
                               "--confidence", str(confidence)])
 
 

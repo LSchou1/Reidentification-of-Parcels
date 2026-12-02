@@ -2,7 +2,8 @@
 
 Use `python obb.py --help`. Commands accept `--config FILE`, `--data-root FOLDER`,
 `--run-name NAME` and `--device auto|cpu|mps|0`. Relative asset paths in YAML are
-relative to the asset root, not to the config file. Defaults are `model_training/obb.yaml` and the `model_training/` folder.
+relative to the module root, not to the data root or config file.
+`--data-root` only changes private data and default experiment-output locations. Defaults are `model_training/obb.yaml` and the `model_training/` folder.
 
 ## Annotation review
 
@@ -71,3 +72,23 @@ training curves** and identifies the best validation epoch; it does not run test
 Prediction accepts `--source IMAGE_OR_FOLDER` and optionally `--weights CHECKPOINT`.
 It needs no manual annotations. Use trained three-class weights; the aerial-image
 pretrained checkpoint is only useful as initialization for this task.
+
+## Separate models, datasets and outputs
+
+- Model paths in YAML (`weights`, `trained_weights`) are relative to `model_training/`.
+- `--weights PATH` is relative to the shell working directory, or absolute. It is
+  supported by train, predict, validate and test. Train uses it only for initialization.
+- `--data-root PATH` locates private `data/` and default experiment outputs.
+- `--dataset PATH` selects a frozen dataset directly for train/validate/test/check,
+  or the destination for split. Validation/test use its frozen labels without
+  requiring source annotation JSON. If source JSON is present, changed annotations
+  are still rejected. Training retains its source-annotation consistency check.
+- `--output PATH` selects the exact stage output for predict/validate/test. It must
+  not already exist. For test, `--threshold-from PATH` selects the validation JSON;
+  its model/dataset hashes must match. Without these flags the historical run layout
+  is retained, including `val/analysis.json` as the default threshold source.
+- Prediction without `--output` creates a fresh `predictions/<UTC timestamp>_<id>/`
+  directory on every invocation, so earlier images and coordinate exports remain.
+
+`python obb.py check --dataset /path/to/frozen/dataset` verifies the frozen file
+manifest without reading the raw-image source directories.
