@@ -26,19 +26,36 @@ def polygon_iou(a, b):
 
 
 def match(predictions, references, threshold=.5, require_same=True):
-    """Match each confidence-ordered prediction to one unmatched reference."""
-    matches, used = [], set()
-    for pi in sorted(range(len(predictions)), key=lambda i: -predictions[i]["confidence"]):
-        eligible = [(polygon_iou(predictions[pi]["points"], ref["points"]), ri)
-                    for ri, ref in enumerate(references) if ri not in used
-                    and (not require_same or predictions[pi]["class"] == ref["class"])]
-        if eligible:
-            overlap, ri = max(eligible)
-            if overlap >= threshold:
-                used.add(ri)
-                matches.append((pi, ri, overlap))
-    return matches
+    """Pair predictions with annotated boxes, visiting highest confidence first.
 
+    Each annotation can be used once. Return (prediction index, reference index,
+    IoU) tuples. Class matching is disabled only for confusion-matrix analysis.
+    """
+    matches = []
+    used_reference_indices = set()
+    prediction_order = sorted(
+        range(len(predictions)),
+        key=lambda index: -predictions[index]["confidence"],
+    )
+    for prediction_index in prediction_order:
+        prediction = predictions[prediction_index]
+        candidates = []
+        for reference_index, reference in enumerate(references):
+            if reference_index in used_reference_indices:
+                continue
+            if require_same and prediction["class"] != reference["class"]:
+                continue
+            overlap = polygon_iou(prediction["points"], reference["points"])
+            candidates.append((overlap, reference_index))
+
+        if not candidates:
+            continue
+        # Keep the existing tie-break: equal IoU selects the larger reference index.
+        overlap, reference_index = max(candidates)
+        if overlap >= threshold:
+            used_reference_indices.add(reference_index)
+            matches.append((prediction_index, reference_index, overlap))
+    return matches
 
 def read_pixels(image):
     pixels = cv2.imdecode(np.frombuffer(Path(image).read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -50,12 +67,16 @@ def read_pixels(image):
 def evaluation_samples(model, dataset, split, names, confidence, imgsz, device):
     for image in sorted((dataset / "images" / split).iterdir()):
         pixels = read_pixels(image)
-        h, w = pixels.shape[:2]
+        height, width = pixels.shape[:2]
         references = []
         label_file = dataset / "labels" / split / (image.stem + ".txt")
         for line in label_file.read_text(encoding="utf-8").splitlines():
             fields = line.split()
-            corners = [float(v) * (w if i % 2 == 0 else h) for i, v in enumerate(fields[1:])]
+            # Convert YOLO's normalized x/y coordinates back to image pixels.
+            corners = []
+            for coordinate_index, value in enumerate(fields[1:]):
+                scale = width if coordinate_index % 2 == 0 else height
+                corners.append(float(value) * scale)
             references.append({"class": names[int(fields[0])], "points": corners})
         result = model.predict(source=str(image), conf=confidence, imgsz=imgsz, device=device, verbose=False)[0]
         predictions = []
@@ -68,6 +89,12 @@ def evaluation_samples(model, dataset, split, names, confidence, imgsz, device):
 
 
 def scores(tp, fp, fn):
+    """Compute detection scores from counts, returning zero for empty denominators.
+
+    tp: correctly matched detections (true positives).
+    fp: unmatched predictions (false positives).
+    fn: annotations without a match (false negatives).
+    """
     precision = tp / (tp + fp) if tp + fp else 0.0
     recall = tp / (tp + fn) if tp + fn else 0.0
     f1 = 2 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else 0.0
@@ -87,8 +114,12 @@ def confidence_scores(samples, candidates, iou):
     rows = []
     for threshold in candidates:
         kept = [correct for confidence, correct in scored_boxes if confidence > threshold]
-        tp = sum(kept)
-        rows.append({"confidence": threshold, **scores(tp, len(kept) - tp, reference_count - tp)})
+        # True counts as 1, so summing the flags counts the correct detections.
+        true_positives = sum(kept)
+        false_positives = len(kept) - true_positives
+        false_negatives = reference_count - true_positives
+        metrics = scores(true_positives, false_positives, false_negatives)
+        rows.append({"confidence": threshold, **metrics})
     return rows
 
 
@@ -282,7 +313,7 @@ def make_report(model, dataset, split, output, confidence=.25, iou=.5, imgsz=128
         samples = evaluation_samples(model, dataset, split, names, confidence, imgsz, device)
 
     for index, (image, pixels, references, predictions) in enumerate(samples):
-        h, w = pixels.shape[:2]
+        height, width = pixels.shape[:2]
         matches = match(predictions, references, iou)
         matched_ious.extend(m[2] for m in matches)
         correct_p, correct_r = {m[0] for m in matches}, {m[1] for m in matches}
@@ -306,7 +337,7 @@ def make_report(model, dataset, split, output, confidence=.25, iou=.5, imgsz=128
             color = (0, 180, 0) if pi in correct_p else (0, 0, 255)
             cv2.polylines(pixels, [points], True, color, 3)
             cv2.putText(pixels, f'{pred["class"]} {pred["confidence"]:.2f}', tuple(points[0]), cv2.FONT_HERSHEY_SIMPLEX, .65, color, 2)
-        scale = min(1, 1600 / max(h, w))
+        scale = min(1, 1600 / max(height, width))
         if scale < 1:
             reference_pixels = cv2.resize(reference_pixels, None, fx=scale, fy=scale)
             pixels = cv2.resize(pixels, None, fx=scale, fy=scale)
