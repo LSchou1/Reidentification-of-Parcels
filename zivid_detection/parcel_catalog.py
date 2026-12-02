@@ -65,6 +65,7 @@ import sys
 
 import numpy as np
 
+from yolo_detector import add_detector_arguments, detector_arguments, detector_options
 LONG_BARCODE = 8  # decoded values at least this long are treated as unique tracking numbers
 OVERVIEW_ROWS_PER_PAGE = 40  # packages per overview image (JPEG allows at most 65535 px per side)
 OVERVIEW_MAX_CROPS = 12  # sightings shown per package (evenly spaced, first and last included)
@@ -797,7 +798,7 @@ def _check_dataset(dataset):
     return frames
 
 
-def _pipeline_arguments(inputs, output_dir, empty_conveyor, timings, workers, image_every):
+def _pipeline_arguments(inputs, output_dir, empty_conveyor, timings, workers, image_every, extra=()):
     args = ["--input", *map(str, inputs), "--output-dir", str(output_dir),
             "--results", str(output_dir / "features.jsonl")]
     if timings:
@@ -807,11 +808,19 @@ def _pipeline_arguments(inputs, output_dir, empty_conveyor, timings, workers, im
     if image_every != 1:
         args += ["--image-every", str(image_every)]
     args += ["--empty-conveyor", str(empty_conveyor)]
-    return args
+    return args + list(extra)
+
+
+def _forwarded_arguments(args):
+    """Detector and report-figure options that the catalog passes on to parcel_pipeline.py."""
+    extra = detector_arguments(args.detectors)
+    if args.report_figures is not None:
+        extra += ["--report-figures", str(args.report_figures), "--report-every", str(args.report_every)]
+    return extra
 
 
 def run_dataset(dataset, config: CompareConfig | None = None, max_age_s: float | None = None,
-                timings=False, workers=1, image_every=1, comparisons=True):
+                timings=False, workers=1, image_every=1, comparisons=True, extra=()):
     """Clean the dataset's result folder, analyse every frame into a fresh catalog and write run_info.json."""
     from parcel_pipeline import StageTimings, main as pipeline_main
 
@@ -822,7 +831,8 @@ def run_dataset(dataset, config: CompareConfig | None = None, max_age_s: float |
     print(f"\n=== {dataset.name}: {len(frames)} frame(s) from {dataset.input} -> {out}", flush=True)
     results = out / "features.jsonl"
     measured = StageTimings(timings)
-    pipeline_args = _pipeline_arguments([dataset.input], out, dataset.empty_conveyor, timings, workers, image_every)
+    pipeline_args = _pipeline_arguments([dataset.input], out, dataset.empty_conveyor, timings, workers, image_every,
+                                        extra)
     if dataset.speed_mm_s:
         pipeline_args += ["--speed", str(dataset.speed_mm_s), "--conveyor-transform", str(dataset.conveyor_transform)]
     code = pipeline_main(pipeline_args)
@@ -857,6 +867,8 @@ def run_dataset(dataset, config: CompareConfig | None = None, max_age_s: float |
         "packages": len(catalog.parcels),
         "barcodes": len({code for parcel in catalog.parcels for code in parcel.barcodes}),
     }
+    if extra:
+        info["pipeline_options"] = list(extra)
     if timings:
         info["timings"] = {
             "pipeline": json.loads((out / "pipeline_timings.json").read_text(encoding="utf-8")),
@@ -868,13 +880,13 @@ def run_dataset(dataset, config: CompareConfig | None = None, max_age_s: float |
 
 
 def run_datasets(datasets, config: CompareConfig | None = None, max_age_s: float | None = None,
-                 timings=False, workers=1, image_every=1, comparisons=True):
+                 timings=False, workers=1, image_every=1, comparisons=True, extra=()):
     """Run datasets strictly one after another; a failure is reported and the next dataset still runs."""
     rows = []
     for dataset in datasets:
         try:
             info = run_dataset(dataset, config, max_age_s, timings=timings, workers=workers, image_every=image_every,
-                               comparisons=comparisons)
+                               comparisons=comparisons, extra=extra)
             rows.append((dataset.name, info["frames"], info["packages"], info["barcodes"], "ok"))
         except Exception as error:
             print(f"\n{dataset.name} FAILED: {error}", file=sys.stderr, flush=True)
@@ -946,7 +958,22 @@ See README.md for workflows and PIPELINE_README.md for detection details.""",
                              "(default: 1, every frame); all frames are still analysed and catalogued")
     parser.add_argument("--no-comparisons", action="store_true",
                         help="Do not write comparisons.csv (every sighting pair; very large for long runs)")
+    parser.add_argument("--report-figures", type=Path, metavar="DIR",
+                        help="Passed to parcel_pipeline.py: save every pipeline step per frame in DIR (needs matplotlib)")
+    parser.add_argument("--report-every", type=int, default=1, metavar="N",
+                        help="With --report-figures: the 1st frame and then every Nth frame (default: 1, all)")
+    add_detector_arguments(parser)
     args = parser.parse_args(argv)
+    args.detectors = detector_options(parser, args)
+    if args.report_every < 1:
+        parser.error("--report-every must be at least 1")
+    if args.report_figures is not None:
+        import importlib.util
+
+        if importlib.util.find_spec("matplotlib") is None:
+            parser.error("--report-figures needs matplotlib: pip install -r requirements-yolo.txt")
+    if args.features and (args.detectors.uses_yolo or args.report_figures is not None):
+        parser.error("detector and --report-figures options need --input, --dataset or --all (they change analysis)")
     if args.workers < 1:
         parser.error("--workers must be at least 1")
     if args.image_every < 1:
@@ -977,7 +1004,8 @@ def main(argv=None):
             return 2
         unique = list({dataset.name: dataset for dataset in selected}.values())
         return run_datasets(unique, config, args.max_age, timings=args.timings, workers=args.workers,
-                            image_every=args.image_every, comparisons=not args.no_comparisons)
+                            image_every=args.image_every, comparisons=not args.no_comparisons,
+                            extra=_forwarded_arguments(args))
     from parcel_pipeline import StageTimings
 
     measured = StageTimings(args.timings)
@@ -1003,7 +1031,7 @@ def main(argv=None):
         results = args.output_dir / "features.jsonl"
         results.unlink(missing_ok=True)  # the pipeline appends; this run re-analyses every input
         pipeline_args = _pipeline_arguments(args.input, args.output_dir, args.empty_conveyor, args.timings,
-                                            args.workers, args.image_every)
+                                            args.workers, args.image_every, _forwarded_arguments(args))
         code = pipeline_main(pipeline_args)
         if code:
             return code

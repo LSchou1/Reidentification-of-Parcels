@@ -79,10 +79,11 @@ import cv2
 import numpy as np
 
 from capture_sequence import build_parser, run, validate_arguments
-from label_features import (ConveyorPlane, Label, LabelDetector, PixelMapping, draw_candidates, draw_labels,
-                            frame_bgr)
+from label_features import (ConveyorPlane, Label, LabelDetector, PixelMapping, _fill_quad, draw_candidates,
+                            draw_labels, frame_bgr)
 from parcel_features import (Parcel, ParcelConfig, background_mask, empty_belt_mismatch, extract_parcels,
                              median_lab)
+from yolo_detector import DetectorOptions, YoloDetector, add_detector_arguments, detector_options, select
 
 
 _PAPER_MIN_L = 204
@@ -166,6 +167,8 @@ class FrameAnalysis:
     barcode_candidates: list = field(default_factory=list, repr=False)  # LabelDetector.candidates (debug)
     color_correction: dict | None = None  # conveyor_color.corrected_cloud_bgr info, when --speed is used
     partial_parcels: list = field(default_factory=list)  # PartialParcel: cut off by the view edge, not catalogued
+    detectors: dict | None = None  # methods/YOLO provenance when a YOLO detector option is used
+    yolo_detections: list = field(default_factory=list, repr=False)  # all YoloDetection boxes of the frame
 
     def to_dict(self):
         record = {
@@ -176,6 +179,8 @@ class FrameAnalysis:
         }
         if self.color_correction is not None:
             record["color_correction"] = self.color_correction
+        if self.detectors is not None:
+            record["detectors"] = self.detectors
         return record
 
     def _partial_dict(self, partial):
@@ -242,18 +247,29 @@ def material_color(parcel: Parcel, labels: list[Label], cloud_bgr, mapping: Pixe
 
 
 class FrameAnalyzer:
-    """Analyses frames; ``color_correction=(speed_mm_s, camera_to_conveyor)`` recolors moving-belt clouds."""
+    """Analyses frames; ``color_correction=(speed_mm_s, camera_to_conveyor)`` recolors moving-belt clouds.
+
+    ``detectors`` (``yolo_detector.DetectorOptions``) selects 3D/YOLO parcels, heuristic/YOLO labels and
+    API/YOLO/YOLO-guided barcodes; the default is the 3D + heuristic + Zivid API pipeline.
+    """
 
     def __init__(self, plane: ConveyorPlane, ignore_mask=None,
                  label_detector: LabelDetector | None = None, parcel_config: ParcelConfig | None = None,
-                 color_correction: tuple | None = None, timings: StageTimings | None = None):
+                 color_correction: tuple | None = None, timings: StageTimings | None = None,
+                 detectors: DetectorOptions | None = None):
         self.plane = plane
         self.ignore_mask = ignore_mask
-        self.label_detector = label_detector or LabelDetector()
+        self.detectors = detectors or DetectorOptions()
+        self.label_detector = label_detector or LabelDetector(barcode_detector=self.detectors.barcode,
+                                                              label_detector=self.detectors.label)
         self.parcel_config = parcel_config or ParcelConfig()
         self.color_correction = color_correction
         self._color_warned = False
         self.timings = timings or StageTimings()
+        self.yolo = YoloDetector(self.detectors.yolo) if self.detectors.uses_yolo else None
+        self._provenance = None
+        self.recorder = None  # report_figures.StepRecorder; the caller selects frames with recorder.begin()
+        self.empty_heights = None  # empty-belt heights (report figures only)
 
     def _cloud_bgr(self, frame, point_cloud, xyz):
         cloud_bgr = cv2.cvtColor(point_cloud.copy_data("bgra_srgb"), cv2.COLOR_BGRA2BGR)
@@ -280,9 +296,12 @@ class FrameAnalyzer:
         xyz = empty_frame.point_cloud().copy_data("xyz")
         plane = ConveyorPlane.fit_empty_belt(xyz)
         config = kwargs.get("parcel_config") or ParcelConfig()
-        return cls(plane=plane, ignore_mask=background_mask(xyz, plane, config), **kwargs)
+        analyzer = cls(plane=plane, ignore_mask=background_mask(xyz, plane, config), **kwargs)
+        analyzer.empty_heights = plane.heights(xyz).astype(np.float32)
+        return analyzer
 
     def analyze(self, frame) -> FrameAnalysis:
+        recording = self.recorder is not None and self.recorder.active
         point_cloud = frame.point_cloud()
         with self.timings.measure("copy_xyz"):
             xyz = point_cloud.copy_data("xyz")
@@ -300,16 +319,33 @@ class FrameAnalyzer:
             if mismatch:
                 raise RuntimeError(f"The empty-belt capture does not match this camera placement ({mismatch}); "
                                    "record a new one with: python capture_sequence.py --count 1 --output-dir <folder>")
+        bgr = frame_bgr(frame)  # rejects frames without a Zivid 2D image
+        mapping = PixelMapping.from_shapes(bgr.shape, xyz.shape)
+        options, yolo_cfg = self.detectors, self.detectors.yolo
+        detections = []
+        if self.yolo is not None:
+            floor = min(yolo_cfg.confidence, yolo_cfg.guided_confidence) if options.barcode == "yolo-guided" \
+                else yolo_cfg.confidence
+            with self.timings.measure("yolo_inference"):
+                detections = self.yolo.detect(bgr, floor)
+        regions = None
+        if options.parcel == "yolo":
+            regions = [mapping.mask_to_cloud(_fill_quad(bgr.shape, d.corners_px), xyz.shape)
+                       for d in select(detections, "parcel", yolo_cfg.confidence)]
         with self.timings.measure("parcel_extraction"):
             partial = []
             parcels = extract_parcels(xyz, plane, cloud_bgr, self.parcel_config, ignore_mask,
-                                     heights=heights.astype(np.float32), color_lab=color_lab, partial=partial)
+                                     heights=heights.astype(np.float32), color_lab=color_lab, partial=partial,
+                                     regions=regions)
 
-        bgr = frame_bgr(frame)  # rejects frames without a Zivid 2D image
-        mapping = PixelMapping.from_shapes(bgr.shape, xyz.shape)
+        yolo_barcodes = () if options.barcode == "api" else select(
+            detections, "barcode", yolo_cfg.guided_confidence if options.barcode == "yolo-guided"
+            else yolo_cfg.confidence)
+        yolo_labels = select(detections, "label", yolo_cfg.confidence) if options.label == "yolo" else ()
         with self.timings.measure("labels_total"):
             labels = self.label_detector.detect_frame(frame, plane=plane, mapping=mapping, xyz=xyz, bgr=bgr,
-                                                     heights=heights, finite=finite, timings=self.timings)
+                                                     heights=heights, finite=finite, timings=self.timings,
+                                                     yolo_barcodes=yolo_barcodes, yolo_labels=yolo_labels)
         with self.timings.measure("label_assignment"):
             assigned, unassigned = assign_labels(parcels, labels, mapping, xyz.shape)
         with self.timings.measure("material_color"):
@@ -324,8 +360,29 @@ class FrameAnalyzer:
                               _image_bbox(parcel.contour, mapping))
             for parcel, parcel_labels in zip(parcels, assigned)
         ]
-        return FrameAnalysis(observations, unassigned, timestamp, bgr, mapping, list(self.label_detector.candidates),
-                             color_info, partial)
+        analysis = FrameAnalysis(observations, unassigned, timestamp, bgr, mapping,
+                                 list(self.label_detector.candidates), color_info, partial, self._detector_record(),
+                                 detections)
+        if recording:
+            raw = None
+            if color_info is not None and self.color_correction is not None:
+                raw = cv2.cvtColor(point_cloud.copy_data("bgra_srgb"), cv2.COLOR_BGRA2BGR)
+            with self.timings.measure("report_figures"):
+                self.recorder.record(self, analysis, {
+                    "xyz": xyz, "heights": heights, "cloud_bgr": cloud_bgr, "raw_cloud_bgr": raw,
+                    "regions": regions, "empty_heights": self.empty_heights})
+        return analysis
+
+    def _detector_record(self):
+        """Methods, YOLO weights/thresholds, inference time and barcode counts; None for the default pipeline."""
+        if self.yolo is None:
+            return None
+        if self._provenance is None:
+            self._provenance = self.yolo.provenance()
+        options = self.detectors
+        return {"parcel": options.parcel, "label": options.label, "barcode": options.barcode,
+                "yolo": self._provenance, "yolo_inference_s": round(self.yolo.last_inference_s, 4),
+                **{k: v for k, v in self.label_detector.summary.items() if k != "barcode_detector"}}
 
 
 def draw_analysis(analysis: FrameAnalysis):
@@ -387,9 +444,10 @@ class ResultWriter:
 
     def __init__(self, analyzer_factory, results_path: Path, image_dir: Path | None, debug_dir: Path | None = None,
                  catalog_path: Path | None = None, reset_catalog: bool = False, timings: StageTimings | None = None,
-                 image_every: int = 1):
+                 image_every: int = 1, recorder=None):
         self.analyzer_factory = analyzer_factory  # called on the first frame, when a zivid.Application exists
         self.analyzer = None
+        self.recorder = recorder  # report_figures.StepRecorder or None
         self.results_path = results_path
         self.image_dir = image_dir
         self.image_every = image_every
@@ -408,6 +466,9 @@ class ResultWriter:
         if self.analyzer is None:
             self.analyzer = self.analyzer_factory()
             self.analyzer.timings = self.timings
+            self.analyzer.recorder = self.recorder
+        if self.recorder is not None:
+            self.recorder.begin(frame_path.stem, self.frame_count)
         with self.timings.measure("analysis"):
             analysis = self.analyzer.analyze(frame)
         record = {"file": str(frame_path), **analysis.to_dict()}
@@ -490,7 +551,8 @@ _saved_images = False
 _saved_debug = False
 
 
-def _init_saved_worker(empty_conveyor, color_correction, images, debug, measured):
+def _init_saved_worker(empty_conveyor, color_correction, images, debug, measured, detectors=None,
+                       report_dir=None, report_every=1):
     """Keep SDK objects process-local and release the scanner before its Application at worker exit."""
     import zivid
 
@@ -498,9 +560,13 @@ def _init_saved_worker(empty_conveyor, color_correction, images, debug, measured
     resources = ExitStack()
     try:
         resources.enter_context(zivid.Application())
-        analyzer = make_analyzer(empty_conveyor, color_correction)
+        analyzer = make_analyzer(empty_conveyor, color_correction, detectors)
         resources.callback(analyzer.release)
         analyzer.timings = StageTimings(measured)
+        if report_dir is not None:
+            from report_figures import StepRecorder
+
+            analyzer.recorder = StepRecorder(report_dir, report_every)
         _saved_analyzer, _saved_images, _saved_debug = analyzer, images, debug
         Finalize(None, resources.close, exitpriority=10)
     except BaseException:
@@ -508,12 +574,14 @@ def _init_saved_worker(empty_conveyor, color_correction, images, debug, measured
         raise
 
 
-def _analyze_saved(path, save_image=True):
+def _analyze_saved(path, save_image=True, index=0):
     import zivid
 
     if _saved_analyzer is None:
         raise RuntimeError("Saved-frame worker has not been initialised")
     analyzer = _saved_analyzer
+    if analyzer.recorder is not None:
+        analyzer.recorder.begin(Path(path).stem, index)
     timings = analyzer.timings
     timings.samples.clear()
     images = []
@@ -539,18 +607,19 @@ def _analyze_saved(path, save_image=True):
     return SavedFrameResult(path, record, description, images, candidates, explanation, timings.samples.copy())
 
 
-def saved_frame_results(paths, workers, empty_conveyor, color_correction, images, debug, measured, image_every=1):
+def saved_frame_results(paths, workers, empty_conveyor, color_correction, images, debug, measured, image_every=1,
+                        detectors=None, report_dir=None, report_every=1):
     """Bound submitted work to the worker count and yield results in the original file order."""
-    paths = ((path, index % image_every == 0) for index, path in enumerate(paths))
+    paths = ((path, index % image_every == 0, index) for index, path in enumerate(paths))
     with ProcessPoolExecutor(
         max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
         initializer=_init_saved_worker,
-        initargs=(empty_conveyor, color_correction, images, debug, measured),
+        initargs=(empty_conveyor, color_correction, images, debug, measured, detectors, report_dir, report_every),
     ) as executor:
         pending = deque()
         try:
-            for path, save_image in paths:
-                pending.append(executor.submit(_analyze_saved, path, save_image))
+            for path, save_image, index in paths:
+                pending.append(executor.submit(_analyze_saved, path, save_image, index))
                 if len(pending) == workers:
                     break
             while pending:
@@ -588,7 +657,21 @@ def parse_arguments(argv=None):
     parser.add_argument("--timings", type=Path, help="Write optional stage timing statistics as JSON to this path")
     parser.add_argument("--workers", type=int, default=1,
                         help="Saved-frame worker processes (default: 1); try 2 if memory permits")
+    parser.add_argument("--report-figures", type=Path, metavar="DIR",
+                        help="Save every pipeline step as NN_<step>.png plus panel.png/.pdf in DIR/<frame>/ "
+                        "(needs matplotlib)")
+    parser.add_argument("--report-every", type=int, default=1, metavar="N",
+                        help="With --report-figures: the 1st frame and then every Nth frame (default: 1, all)")
+    add_detector_arguments(parser)
     args = validate_arguments(parser, parser.parse_args(argv))
+    args.detectors = detector_options(parser, args)
+    if args.report_every < 1:
+        parser.error("--report-every must be at least 1")
+    if args.report_figures is not None:
+        import importlib.util
+
+        if importlib.util.find_spec("matplotlib") is None:
+            parser.error("--report-figures needs matplotlib: pip install -r requirements-yolo.txt")
     if args.workers < 1:
         parser.error("--workers must be at least 1")
     if args.image_every < 1:
@@ -610,7 +693,8 @@ def zdf_paths(inputs):
             yield path
 
 
-def make_analyzer(empty_conveyor: Path, color_correction: tuple | None = None):
+def make_analyzer(empty_conveyor: Path, color_correction: tuple | None = None,
+                  detectors: DetectorOptions | None = None):
     """``color_correction`` is (speed mm/s, transform .yml path); needs a zivid.Application to load the .yml."""
     if color_correction is not None:
         from conveyor_color import load_transform
@@ -621,8 +705,11 @@ def make_analyzer(empty_conveyor: Path, color_correction: tuple | None = None):
     import zivid
 
     with zivid.Frame(empty_conveyor) as empty_frame:
-        analyzer = FrameAnalyzer.from_empty_conveyor(empty_frame, color_correction=color_correction)
+        analyzer = FrameAnalyzer.from_empty_conveyor(empty_frame, color_correction=color_correction,
+                                                     detectors=detectors)
     print(f"Conveyor plane and background from {empty_conveyor}", flush=True)
+    if detectors is not None and detectors.uses_yolo:
+        print(f"Detectors: {detectors.describe()} (YOLO {Path(detectors.yolo.weights).name})", flush=True)
     return analyzer
 
 
@@ -644,9 +731,15 @@ def main(argv=None):
             print(f"Conveyor transform not found: {args.conveyor_transform}", file=sys.stderr)
             return 1
         color_correction = (args.speed, args.conveyor_transform)
-    writer = ResultWriter(lambda: make_analyzer(args.empty_conveyor, color_correction), args.results,
+    recorder = None
+    if args.report_figures is not None:
+        from report_figures import StepRecorder
+
+        recorder = StepRecorder(args.report_figures, args.report_every)
+    writer = ResultWriter(lambda: make_analyzer(args.empty_conveyor, color_correction, args.detectors), args.results,
                           None if args.no_images else args.output_dir, args.output_dir if args.debug else None,
-                          args.catalog, args.reset_catalog, timings=timings, image_every=args.image_every)
+                          args.catalog, args.reset_catalog, timings=timings, image_every=args.image_every,
+                          recorder=recorder)
 
     if args.input is None:
         try:
@@ -666,6 +759,7 @@ def main(argv=None):
                     for result in saved_frame_results(
                         paths, min(args.workers, len(paths)), args.empty_conveyor, color_correction,
                         not args.no_images, args.debug, args.timings is not None, args.image_every,
+                        args.detectors, args.report_figures, args.report_every,
                     ):
                         writer.write_saved(result)
             finally:
