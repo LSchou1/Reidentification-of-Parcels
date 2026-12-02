@@ -41,7 +41,7 @@ def match(predictions, references, threshold=.5, require_same=True):
 
 
 def read_pixels(image):
-    pixels = cv2.imread(str(image))
+    pixels = cv2.imdecode(np.frombuffer(Path(image).read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
     if pixels is None:
         raise ValueError(f"Cannot read evaluation image: {image}")
     return pixels
@@ -53,7 +53,7 @@ def evaluation_samples(model, dataset, split, names, confidence, imgsz, device):
         h, w = pixels.shape[:2]
         references = []
         label_file = dataset / "labels" / split / (image.stem + ".txt")
-        for line in label_file.read_text().splitlines():
+        for line in label_file.read_text(encoding="utf-8").splitlines():
             fields = line.split()
             corners = [float(v) * (w if i % 2 == 0 else h) for i, v in enumerate(fields[1:])]
             references.append({"class": names[int(fields[0])], "points": corners})
@@ -255,13 +255,13 @@ def make_report(model, dataset, split, output, confidence=.25, iou=.5, imgsz=128
     if select_confidence and not PREDICTION_FLOOR <= confidence <= 1:
         raise ValueError(f"The preferred confidence must be between {PREDICTION_FLOOR:g} and 1.")
     dataset, output = Path(dataset), Path(output)
-    config = yaml.safe_load((dataset / "data.yaml").read_text())
+    config = yaml.safe_load((dataset / "data.yaml").read_text(encoding="utf-8"))
     names = list(config["names"].values()) if isinstance(config["names"], dict) else config["names"]
     predictions_dir = output / "pictures"
     predictions_dir.mkdir(parents=True, exist_ok=True)
     totals = {name: {"tp": 0, "fp": 0, "fn": 0} for name in names}
     split_file = dataset / "split.json"
-    split_images = json.loads(split_file.read_text())["images"] if split_file.is_file() else {}
+    split_images = json.loads(split_file.read_text(encoding="utf-8"))["images"] if split_file.is_file() else {}
     batch_by_file = {entry["file"]: entry.get("batch") for entry in split_images.values()}
     batch_totals = {}
     matrix_names = [*names, "background"]
@@ -311,8 +311,10 @@ def make_report(model, dataset, split, output, confidence=.25, iou=.5, imgsz=128
             reference_pixels = cv2.resize(reference_pixels, None, fx=scale, fy=scale)
             pixels = cv2.resize(pixels, None, fx=scale, fy=scale)
         picture = f"{index:04d}.jpg"
-        if not cv2.imwrite(str(predictions_dir / picture), np.hstack((reference_pixels, pixels))):
+        written, encoded = cv2.imencode(".jpg", np.hstack((reference_pixels, pixels)))
+        if not written:
             raise ValueError(f"Cannot save review image: {image}")
+        (predictions_dir / picture).write_bytes(encoded.tobytes())
         class_counts = {}
         batch = batch_by_file.get(image.name)
         if batch and batch not in batch_totals:

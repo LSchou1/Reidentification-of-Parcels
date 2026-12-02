@@ -1,14 +1,12 @@
-# Three data folders
+# Local private data
 
-- `raw/<batch>/`: unchanged original photographs.
-- `annotated/<batch>/`: pictures with reference boxes directly in the folder and ONE `annotations.json`.
-- `output/<batch>/`: annotation gallery, named experiments and the fixed split record.
+This folder is excluded from Git except for this guide and empty placeholders.
+See [docs/data.md](../docs/data.md) for the annotation format and private-asset import.
 
-Open `output/next_batch/index.html` for current results. The current batch is already annotated.
-Raw photos stay clean; JSON stores original-pixel `[x1, y1, x2, y2]` boxes, physical group IDs and annotation review status.
-YOLO files are generated automatically under output when splitting. Do not draw boxes into training images.
-Older reports and retired projects are stored in `tmp/archive/` at project root.
-Settings: `../workflow.yaml`. Guide: `../docs/simple_workflow.md`.
-Photos, coordinates, weights, reports and archives stay local and are excluded from Git.
+- `raw/<batch>/`: clean original images.
+- `annotated/<batch>/obb/annotations.json`: reviewed OBB reference corners.
+- `output/obb/datasets/<dataset_name>/`: immutable split and its manifest.
+- `output/obb/<run_name>/`: training, validation, test and analysis outputs.
 
-Disposable generated training data, previews and scratch files go in `../tmp/`. Deleting tmp does not delete source data or reports.
+Keep the report datasets, annotations and results together in a separate backup.
+Do not delete or regenerate the report's frozen split when moving computers.

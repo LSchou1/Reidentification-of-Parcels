@@ -1,7 +1,7 @@
 # Rotated boxes: choose batches and classes here.
 batches: [Single_label_up, Single_label_down, Overlap]
 classes: [barcode, label, parcel]
-run_name: obb_50epo_24batch
+run_name: obb_new_experiment
 # Reuse this dataset name for experiments that must share the same test images.
 dataset_name: three_batches_recording_v1
 # Keep frames from each recording together, with all batches in every split.
@@ -9,9 +9,9 @@ split_by_recording: true
 
 # Local pretrained OBB weights. They must be trained on our classes first.
 weights: models/yolov8s-obb.pt
-device: mps                  # Use cpu if the Apple GPU is unavailable.
+device: auto                 # CUDA, then MPS, then CPU; override with --device.
 imgsz: 1280
-confidence: 0.25             # Fixed on validation, then reused for test.
+confidence: 0.35             # Prediction default; train selects confidence on validation.
 iou: 0.50
 seed: 42
-training: {epochs: 50, batch: 24, patience: 15}
+training: {epochs: 50, batch: 16, patience: 15, seed: 0, workers: 0}

@@ -29,3 +29,13 @@ models/*
 
 # Retired projects and original annotation history stay local.
 /tmp/
+
+# Distribution bundles and generated analysis stay local.
+/exports/
+/outputs/
+/analysis/output/
+*.pt
+*.onnx
+*.zip
+.env
+.env.*

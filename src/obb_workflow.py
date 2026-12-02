@@ -1,9 +1,10 @@
-"""A separate YOLO oriented-box workflow; existing detection models stay untouched.
+"""YOLO oriented-box dataset, training and evaluation workflow.
 
 Run ``python -m src.obb_workflow --help`` for the small command-line guide.
 Coordinates in the reviewed JSON are four ordered image-pixel corners per box.
 """
 import argparse
+from contextlib import contextmanager
 import csv
 import hashlib
 import json
@@ -60,8 +61,39 @@ def dataset_hashes(root):
 def verify_dataset(root):
     root = Path(root)
     manifest = root / 'manifest.json'
-    if not manifest.is_file() or json.loads(manifest.read_text()) != dataset_hashes(root):
+    if not manifest.is_file() or json.loads(manifest.read_text(encoding="utf-8")) != dataset_hashes(root):
         raise ValueError('Frozen OBB dataset changed or is incomplete. Create a new split.')
+
+
+def source_identity(source):
+    """Compare content and batch identity, not a previous computer's absolute paths."""
+    batch = source.get("batch")
+    if batch is None:
+        batch = source["raw"].replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    return {"batch": batch, "annotation_sha256": source["annotation_sha256"]}
+
+
+def resolve_device(device):
+    if device != "auto":
+        return device
+    import torch
+    if torch.cuda.is_available():
+        return "0"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+@contextmanager
+def training_yaml(root):
+    """Resolve a moved frozen dataset without changing its manifest or provenance."""
+    root = Path(root).resolve()
+    config = yaml.safe_load((root / "data.yaml").read_text(encoding="utf-8"))
+    config.update(path=str(root), train="images/train", val="images/val", test="images/test")
+    with tempfile.TemporaryDirectory(prefix="obb_dataset_") as temp:
+        path = Path(temp) / "data.yaml"
+        path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+        yield path
 
 
 def read_samples(raw, annotation_file, classes=CLASSES):
@@ -77,7 +109,7 @@ def read_samples(raw, annotation_file, classes=CLASSES):
             raise ValueError(f"Image is outside raw folder: {image}")
         name = image.relative_to(raw).as_posix()
         record = records[name]
-        pixels = cv2.imread(str(image))
+        pixels = cv2.imdecode(np.frombuffer(image.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
         if pixels is None:
             raise ValueError(f"Cannot read image: {name}")
         height, width = pixels.shape[:2]
@@ -187,8 +219,8 @@ def split_dataset(raw, annotation_file, destination, classes=CLASSES, seed=42, b
                                        "batch": sample["batch"]}
             if split_by_recording:
                 mapping[sample["name"]]["recording"] = sample["recording"]
-        (root / "data.yaml").write_text(yaml.safe_dump({"path": str(destination), "train": "images/train", "val": "images/val", "test": "images/test", "names": dict(enumerate(classes))}, sort_keys=False))
-        sources = [{"raw": str(Path(raw_dir).resolve()), "annotations": str(Path(annotation).resolve()),
+        (root / "data.yaml").write_text(yaml.safe_dump({"path": ".", "train": "images/train", "val": "images/val", "test": "images/test", "names": dict(enumerate(classes))}, sort_keys=False))
+        sources = [{"batch": Path(raw_dir).name,
                     "annotation_sha256": file_hash(annotation)} for raw_dir, annotation in pairs]
         (root / "split.json").write_text(json.dumps({"seed": seed, "warning": warning, "sources": sources,
                                                      "classes": list(classes), "images": mapping}, indent=2) + "\n")
@@ -242,6 +274,8 @@ def main(argv=None):
             sub.add_argument("--epochs", type=int, default=30)
             sub.add_argument("--batch", type=int, default=4)
             sub.add_argument("--patience", type=int, default=10)
+            sub.add_argument("--seed", type=int, default=0, help="Training seed; independent of split seed")
+            sub.add_argument("--workers", type=int, default=0, help="Data-loader workers (0 is portable)")
     args = parser.parse_args(argv)
     if args.command == "split":
         if len(set(args.classes)) != len(args.classes):
@@ -252,6 +286,7 @@ def main(argv=None):
                                batches=args.batch, split_by_recording=args.split_by_recording)
         print(f"Saved frozen split for {len(result)} images in {args.dataset}.")
         return
+    args.device = resolve_device(args.device)
     model = open_obb_model(args.weights)
     output = Path(args.output).resolve()
     if output.exists():
@@ -269,21 +304,23 @@ def main(argv=None):
         verify_dataset(dataset.parent)
         if args.command == "train":
             train_classes = {int(line.split()[0]) for label in (dataset.parent / 'labels' / 'train').glob('*.txt')
-                             for line in label.read_text().splitlines() if line.strip()}
-            expected_classes = set(range(len(yaml.safe_load(dataset.read_text())['names'])))
+                             for line in label.read_text(encoding="utf-8").splitlines() if line.strip()}
+            expected_classes = set(range(len(yaml.safe_load(dataset.read_text(encoding="utf-8"))['names'])))
             if train_classes != expected_classes:
                 raise ValueError('Training split must contain at least one example of every enabled class.')
-            model.train(data=str(dataset), epochs=args.epochs, batch=args.batch, patience=args.patience, **common)
+            with training_yaml(dataset.parent) as resolved:
+                model.train(data=str(resolved), epochs=args.epochs, batch=args.batch,
+                            patience=args.patience, seed=args.seed, workers=args.workers, **common)
             export_training_map(output)
         else:
-            names = yaml.safe_load(dataset.read_text())["names"]
+            names = yaml.safe_load(dataset.read_text(encoding="utf-8"))["names"]
             expected = list(names.values()) if isinstance(names, dict) else names
             actual = [model.names[i] for i in range(len(model.names))]
             if actual != expected:
                 raise ValueError("Model classes do not match this dataset; use weights trained for these classes.")
             provenance = {'model_sha256': file_hash(args.weights), 'dataset_sha256': file_hash(dataset.parent / 'manifest.json')}
             if args.command == 'test':
-                selected = json.loads(Path(args.threshold_from).read_text())
+                selected = json.loads(Path(args.threshold_from).read_text(encoding="utf-8"))
                 if selected.get('split') != 'val' or selected.get('provenance') != provenance:
                     raise ValueError('Test requires the validation analysis.json for these exact weights and dataset.')
                 args.confidence, args.iou = selected['confidence'], selected['iou']
