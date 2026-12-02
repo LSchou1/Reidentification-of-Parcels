@@ -6,7 +6,7 @@ Run commands from `bachelor-detection` with its `.venv`. Settings are in
 Select the batch folder names and object classes in that file:
 
 ```yaml
-batches: [next_batch]             # Or [next_batch, batch_02]
+batches: [next_batch, real_photos] # ONE model uses both batches
 input: data/raw/{batch}
 annotations: data/annotated/{batch}
 output: data/output/{batch}
@@ -15,15 +15,22 @@ classes: [barcode, label, parcel]
 split_mode: exploratory          # Current experiment on familiar parcels
 ```
 
-Only change `batches` to select data; keep `{batch}` in the paths. All workflow
-commands and annotation-gallery export run each selected batch separately, in
-the listed order. Each batch keeps its own annotations, fixed split, reports and
-trained model. This selection does not pool batches into one model or calculate
-combined metrics. If a batch fails, the command stops before later batches.
+Only change `batches` to select data; keep `{batch}` in the paths. Model commands
+use **one shared dataset and one model**. Training sets are joined
+with training sets, validation with validation, and test with test. Existing split
+assignments are preserved, so an earlier test photo cannot become training data.
+Preparation, whole-batch inspection and annotation-gallery export still run per
+batch. Raw photos and coordinate JSON remain in their original batch folders.
+Shared model reports are in `data/output/combined/`, and generated training copies
+are in `tmp/combined/<run_name>/`. With one selected batch, existing single-batch
+paths still work. Choose a new `run_name` when changing the selected batches;
+earlier models and results remain saved. A shared model trains once on the pooled
+training data from the configured pretrained weights, rather than resetting for
+every batch or continuing through batches one after another.
 Every selected batch needs reviewed annotations for every active class when
 running analysis or training. Both current batches support all three classes.
 The 23 `real_photos` images now contain 31 parcel boxes, 27 barcode boxes and
-10 shipping-label boxes. Both current batches can run with `split_mode: exploratory`.
+18 label boxes, including test stickers. Both current batches can run with `split_mode: exploratory`.
 Their conservative collection groups remain unchanged. Evaluation on different
 physical parcels needs the separate `grouped` mode and enough independent groups.
 
@@ -37,18 +44,20 @@ data/
     photo_002.jpg
     annotations.json              # The ONLY coordinate file you edit
   output/next_batch/
-    index.html                    # Links to this batch's model experiments
+    index.html                    # Existing single-batch experiments
     inference/index.html          # Whole-batch inference, metrics and pictures
     experiments/                  # One named folder per model experiment
     dataset_split_exploratory.json # Permanent split record for the current mode
-tmp/next_batch/                   # Editor, thumbnails and generated training copies
+  output/combined/                 # ONE model and comparison across selected batches
+tmp/next_batch/                    # Editor and this batch's generated split
+tmp/combined/<run_name>/           # Generated dataset for the shared model
 ```
 
 Earlier experiments, retired projects and annotation history are kept locally
 in `tmp/archive/`. They are not part of the active workflow.
 
 **The current 100-photo batch is already prepared and annotated.** Its final
-boxes contain 485 parcels, 123 barcodes and 31 whole shipping labels. Keep those
+boxes contain 485 parcels, 123 barcodes and 144 labels (shipping and test stickers). Keep those
 boxes and collection group IDs. Exploratory splitting is enabled for experiments
 with these familiar parcels; no new annotation or preparation is needed.
 
@@ -98,9 +107,11 @@ also means unannotated, not a negative example. When adding a class to an
 existing batch, review its images before filling that class's boxes or negatives.
 
 Parcel, shipping-label and barcode boxes can overlap. Annotate every visible
-instance, including unreadable barcodes. A shipping label is the whole physical
-label; a barcode box covers the visible bar pattern. Keep one visibility policy
-throughout the batch. `excluded` regions and review notes are optional metadata.
+instance, including unreadable barcodes. `label` means the whole physical shipping
+label OR test/dimension/weight sticker, whether or not it contains a barcode.
+A barcode box covers the visible bar pattern. Test stickers previously marked
+`excluded` have been moved into `label`; they are training/evaluation targets.
+Keep one visibility policy throughout the batch. Review notes are metadata.
 
 The photographs in `raw/` stay clean. Pictures in `annotated/` show the reference
 boxes. Training reads the raw photographs and the JSON coordinates separately;
@@ -122,6 +133,11 @@ and missed detections. CSV and JSON downloads are linked from that page.
 The low 0.05 threshold keeps weak proposals visible for this inspection;
 change it in the command to inspect another value. Saved predictions are reused.
 Without `--confidence`, the command uses the configured confidence.
+
+To run a saved model on the selected batch, add `--weights path/to/best.pt`.
+Its report is saved separately in `data/output/<batch>/inference_trained/index.html`.
+For evaluating another batch, use the confidence selected on the model's original
+validation set; do not tune it using the new evaluation batch.
 
 This uses clean raw photos and the final coordinate JSON. It performs no
 training or automatic threshold selection and does not modify the annotations,
@@ -170,6 +186,11 @@ It freezes image hashes, coordinates, group assignments, seed and class-specific
 views. Changing classes reuses the same group assignment and remaps class IDs.
 Do not edit a frozen view; use a new batch/output for later data corrections.
 Every active class needs examples in the training split.
+For a shared model this requirement applies to the combined training set; each
+individual batch does not need to contain every class. Exact duplicate photos
+across batches must remain in the same split. The code stops if existing splits
+conflict, instead of silently moving a test image into training. In grouped mode,
+use consistent physical parcel IDs across batches too.
 
 ## 4. Measure pretrained inference BEFORE supervised training
 
@@ -199,7 +220,7 @@ early stopping and confidence threshold. Test data is used after those choices
 are frozen, with both systems evaluated on the same held-out images. In exploratory
 mode the images are held out, while physical parcel identities may overlap training.
 
-The default maximum is 100 epochs, batch 4, patience 20, CPU and input size 1280.
+The default maximum is 30 epochs, batch 4, patience 20, MPS (Mac GPU) and input size 1280.
 Change these in `workflow.yaml`. Change `run_name` for another experiment.
 `classes: [barcode, label, parcel]` enables all classes; remove names to omit them.
 Master JSON boxes remain intact when a class is disabled.
@@ -222,14 +243,16 @@ it does not isolate training as the only changed factor.
 
 Open `tmp/next_batch/annotation_review/index.html` to select, move, resize,
 add or delete boxes. This disposable editor can be regenerated at any time.
-Open `data/output/next_batch/index.html` for completed model experiments.
+Open `data/output/combined/index.html` for shared model experiments, or
+`data/output/next_batch/index.html` for the completed single-batch experiment.
 Export `annotations.json`, then ask the assistant to import it into the batch.
 Browser drafts do not modify the saved coordinate file automatically.
 
 `tmp/<batch>/thumbnails/` contains smaller gallery previews. The gallery falls
 back to full-size previews if the thumbnail cache is deleted.
 `data/annotated/<batch>/` contains the full-size pictures with reference boxes.
-`tmp/` contains generated YOLO datasets and scratch files. It can be deleted.
+`tmp/` contains generated YOLO datasets and scratch files. Delete it only when
+no workflow command or training process is running.
 The permanent `output/<batch>/dataset_split.json` preserves the exact assignment;
 the next workflow run rebuilds the same training copies from photos and JSON.
 Raw photos, reference pictures, coordinate JSON, checkpoints and reports remain

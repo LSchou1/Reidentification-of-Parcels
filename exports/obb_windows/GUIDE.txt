@@ -1,0 +1,56 @@
+﻿OBB-DETEKTION - WINDOWS 10/11, 64-BIT (Intel/AMD)
+
+1. Pak HELE ZIP-filen ud, f.eks. til C:\OBB. Start ikke inde fra ZIP-filen.
+2. Kopier billeder til mappen input.
+3. Dobbeltklik START.cmd og vent. Resultaterne aabnes i din browser.
+
+Python, modellen og Windows-biblioteker er med i pakken. Ingen pip-kommandoer,
+Python-installation, MATLAB, internetforbindelse eller NVIDIA-GPU er noedvendig
+for detektion. Der bruges CPU, et billede ad gangen. 8 GB RAM eller mere er
+et praktisk udgangspunkt. Hastigheden afhaenger af PC'en og billedstoerrelsen.
+
+INPUT
+PNG, JPG/JPEG, BMP, TIF/TIFF og WEBP understottes. Laeg billeder direkte i
+input (ikke undermapper). EXIF-orientering normaliseres inden detektion.
+Kun foerste side/frame i et TIFF/WEBP-billede behandles.
+
+RESULTATER
+Hver start opretter en ny mappe under output. Tidligere koersler bevares.
+- index.html: galleri med klasse, confidence og antal fund pr. billede.
+- pictures: billeder med oriented bounding boxes.
+- images: kopier af de behandlede billeder, uden bokse.
+- detections.csv / detections.json: klasse, confidence og boksens fire hjoerner
+  i pixels i det orienteringskorrigerede billede.
+- input_manifest.json: sammenhaeng mellem originalnavne og resultatfiler.
+Ingen annoteringer er noedvendige. Stregkoder lokaliseres, men afkodes ikke.
+
+MODEL OG CONFIDENCE
+Modellen er best.pt fra obb_original_e50_b16_20261126, batch 16,
+bedste epoke 40 af 50. Validerings-mAP50-95: 69,397 %.
+Klasser: barcode, label og parcel.
+Standard-confidence er 0.35 (valgt ved hoejeste F1 paa valideringssaettet).
+Ved confidence 0.35 var F1 92,976 %, ved 0.45 var F1 92,920 % ved polygon-IoU 0.50.
+Dette er historiske valideringsresultater, ikke scores paa nye billeder.
+
+Du kan aendre confidence i settings.json med Notesblok:
+  "confidence": 0.45
+Brug punktum som decimaltegn. Hoejere confidence fjerner flere detektioner.
+imgsz er 1280 som under traeningen. En lavere vaerdi kan vaere hurtigere,
+men kan paavirke detektion af smaa labels og stregkoder.
+
+HVIS NOGET FEJLER
+- Ved DLL-fejl, WinError 126 eller manglende MSVCP140/VCRUNTIME: koer den
+  medfoelgende officielle Microsoft VC_redist.x64.exe, og start igen.
+  Denne engangsinstallation kan kraeve administratorrettigheder.
+- Se fejlbeskeden i vinduet og output\seneste_fejl.txt.
+- Ved en beskyttet mappe: flyt pakken til en mappe, du har skriveret til.
+- Ved lange stier eller fejl under udpakning: brug en kort sti som C:\OBB.
+- Windows ARM og 32-bit Windows er ikke maalplatformen for denne pakke.
+
+TEKNISK
+Python 3.12.10 embedded x64, Ultralytics 8.4.115, PyTorch 2.8.0 CPU.
+Alle Windows-pakker og deres versioner findes i runtime_packages.txt.
+Modelidentitet og SHA-256 findes i model\provenance.json.
+Pakken inkluderer kildekode i app\run.py og bibliotekslicenser i runtime.
+Detektionskoden og modellen er afproevet paa Mac. Den medfoelgende Windows-
+runtime og START.cmd er ikke koert paa en fysisk Windows-PC her.

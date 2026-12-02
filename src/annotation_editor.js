@@ -2,7 +2,7 @@
 // Each reviewed dataset gets its own draft, so older boxes cannot overwrite a new review.
 // Previous browser drafts are kept under their previous keys.
 const storageKey = 'barcode-ml-next-batch-annotations-v2-' + annotationRevision;
-const classInfo = {b:['Barcode','#25b9ff'], l:['Shipping label','#39d879'], p:['Parcel','#ff5757'], e:['Excluded sticker','#ffb82e']};
+const classInfo = {b:['Barcode','#25b9ff'], l:['Label','#39d879'], p:['Parcel','#ff5757']};
 const $ = id => document.getElementById(id);
 let data = structuredClone(originalData);
 const keys = Object.keys(data), history = new Map();
@@ -40,10 +40,11 @@ function download() {
   const coordinates = {};
   for (const item of Object.values(data)) {
     const record = {...item.record};
-    for (const [short, name] of Object.entries({b:'barcode', l:'label', p:'parcel', e:'excluded'})) {
+    for (const [short, name] of Object.entries({b:'barcode', l:'label', p:'parcel'})) {
       // Preserve missing class annotations in older batches; do not create fake negatives.
       if (name in record || (item.annotation[short] || []).length) record[name] = item.annotation[short] || [];
     }
+    delete record.excluded; // Old test-sticker boxes now belong to label.
     record.note = item.annotation.note || '';
     coordinates[item.filename] = record;
   }
@@ -79,7 +80,7 @@ function requestPaint() {
 function paint() {
   if (current < 0 || editor.hidden) return;
   ctx.setTransform(view.dpr,0,0,view.dpr,0,0); ctx.clearRect(0,0,view.width,view.height);
-  for (const type of ['p','l','b','e']) {
+  for (const type of ['p','l','b']) {
     (annotations()[type] || []).forEach((box,index) => {
       const [x1,y1,x2,y2] = box.map((v,i) => v*(i%2 ? view.sy : view.sx));
       const active = selected?.type === type && selected.index === index;
@@ -106,7 +107,7 @@ function updatePanel() {
   const list = $('box-list'); list.replaceChildren();
   if (!selectedBox()) selected = null;
   $('delete-selected').disabled = !selected; $('undo').disabled = !history.get(keys[current])?.length;
-  for (const type of ['p','l','b','e']) (annotations()[type] || []).forEach((box,index) => {
+  for (const type of ['p','l','b']) (annotations()[type] || []).forEach((box,index) => {
     const row = document.createElement('div');
     row.className = 'box-row'+(selected?.type === type && selected.index === index ? ' selected' : '');
     const label = document.createElement('span'); label.style.color = classInfo[type][1]; label.textContent = classInfo[type][0];
@@ -139,7 +140,7 @@ function handleAt(p) {
 }
 function hitTest(p) {
   const hits = [];
-  for (const type of ['b','l','e','p']) (annotations()[type] || []).forEach((box,index) => {
+  for (const type of ['b','l','p']) (annotations()[type] || []).forEach((box,index) => {
     const [x1,y1,x2,y2] = box, tolerance = 5/view.sx;
     if (p.x < x1-tolerance || p.x > x2+tolerance || p.y < y1-tolerance || p.y > y2+tolerance) return;
     const edge = Math.min(Math.abs(p.x-x1),Math.abs(p.x-x2),Math.abs(p.y-y1),Math.abs(p.y-y2))*view.sx;
@@ -244,7 +245,12 @@ $('import').onchange = async event => {
     for (const key of keys) {
       const item = data[key], record = imported[item.filename];
       item.record = structuredClone(record);
-      item.annotation = {b:record.barcode || [], l:record.label || [], p:record.parcel || [], e:record.excluded || [], note:record.note || ''};
+      // Older exports called the test stickers "excluded". Include them as labels.
+      const labels = [...(record.label || [])];
+      for (const box of record.excluded || []) {
+        if (!labels.some(existing => JSON.stringify(existing) === JSON.stringify(box))) labels.push(box);
+      }
+      item.annotation = {b:record.barcode || [], l:labels, p:record.parcel || [], note:record.note || ''};
     }
     selected = null; history.clear(); persist(); if (current>=0) { updatePanel(); requestPaint(); }
   } catch (error) { alert('Could not import: '+error.message); }

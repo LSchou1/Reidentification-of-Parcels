@@ -110,7 +110,7 @@ det kan ikke opdage alle næsten ens frames. Et header-only groups.csv er tomt.
 
 ```sh
 .venv/bin/python -m src.train_barcodes train --data tmp/manual_dataset/data.yaml --dry-run
-.venv/bin/python -m src.train_barcodes train --data tmp/manual_dataset/data.yaml --output data/output/training/own_v1 --epochs 100 --batch 4 --device cpu
+.venv/bin/python -m src.train_barcodes train --data tmp/manual_dataset/data.yaml --output data/output/training/own_v1 --epochs 30 --batch 4 --device cpu
 ```
 
 `--dry-run` kontrollerer data og udskriver opsætningen uden at indlæse modellen,

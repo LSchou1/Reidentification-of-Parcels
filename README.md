@@ -1,6 +1,6 @@
 # Bachelor detection
 
-Detect parcels, whole shipping labels and barcodes. Measure a pretrained baseline,
+Detect parcels, whole labels (shipping labels and test stickers) and barcodes. Measure a pretrained baseline,
 then train on your annotated data and compare the results.
 
 ## Three data folders
@@ -15,7 +15,7 @@ tmp/                           Disposable caches, scratch work and retired copie
 
 The current 100-image batch is `next_batch`. The earlier 23-photo collection is
 `real_photos`; it is now annotated for all three classes too (31 parcel boxes,
-27 barcode boxes and 10 label boxes). Earlier reports, retired projects and
+27 barcode boxes and 18 label boxes). Earlier reports, retired projects and
 annotation history are in `tmp/archive/`.
 
 For the current batch:
@@ -40,16 +40,20 @@ Choose batches, active classes and training settings in [`workflow.yaml`](workfl
 See [the workflow guide](docs/simple_workflow.md) for grouping and evaluation.
 
 ```yaml
-batches: [next_batch]              # Folder names inside data/raw/
+batches: [next_batch, real_photos] # Folder names inside data/raw/; ONE model
 classes: [barcode, label, parcel]
 ```
 
 For several batches, use e.g. `batches: [next_batch, batch_02]`. Leave `{batch}`
 in the four path settings; the code fills it in for each selected batch.
-Every workflow command runs the selected batches in order, with separate reports,
-splits and trained models. Batches are not combined into one training dataset.
-The annotation-gallery command uses the same selection. An error stops the command;
-already completed batch results remain saved.
+Training uses **one shared model for all selected batches**. The code joins their
+training images, validation images and test images separately, preserving each
+batch's frozen split. It saves one comparison and model in `data/output/combined/`.
+With one batch selected, its existing output location is kept.
+Preparation, whole-batch inspection and the annotation gallery still run per batch.
+Select all the older and newer batches you want the shared model to learn from;
+change `run_name` when changing that selection. This trains once on the combined
+training data, starting from the configured pretrained weights.
 
 ```sh
 # Show the current paths and dataset status.
@@ -71,7 +75,7 @@ already completed batch results remain saved.
 ```
 
 **The current batch is already prepared and annotated.** Its final annotations
-contain 485 parcels, 123 barcodes and 31 shipping labels. Run `inspect` now to get
+contain 485 parcels, 123 barcodes and 144 labels, including dimension/weight test stickers. Run `inspect` now to get
 the pictures and per-class analysis in `data/output/next_batch/inference/index.html`.
 This is exploratory inference on the whole batch, not a held-out test. It uses
 `classes` from `workflow.yaml`, never trains, and does not change the later
@@ -99,7 +103,8 @@ selects checkpoints and confidence thresholds. Test data stays held back until
 those choices are frozen. Reports include IoU, confusion matrices, precision,
 recall, F1, AP/mAP, CSV/JSON and a before/after comparison. No accuracy is calculated.
 
-Open `data/output/next_batch/index.html` for model experiment links.
+Open `data/output/combined/index.html` for shared model experiment links, or
+`data/output/next_batch/index.html` for the completed single-batch experiment.
 The annotation editor is in `tmp/next_batch/annotation_review/index.html`.
 `tmp/` contains disposable generated files. The fixed split record stays with
 the permanent results so training copies can be rebuilt after deleting `tmp/`.

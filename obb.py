@@ -1,0 +1,153 @@
+"""Start the rotated-box workflow: edit obb.yaml, then run python obb.py --help."""
+import argparse
+import hashlib
+import html
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent
+
+# This optional temporary runtime helps on Macs whose .venv is still in iCloud.
+runtime = ROOT / "tmp/obb_review/runtime"
+if runtime.is_dir():
+    sys.path.insert(0, str(runtime))
+    os.environ["PYTHONPATH"] = str(runtime) + os.pathsep + os.environ.get("PYTHONPATH", "")
+    os.environ.setdefault("YOLO_CONFIG_DIR", str(ROOT / "tmp/obb_review/yolo_config"))
+    os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "tmp/obb_review/matplotlib"))
+import yaml
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Rotated-box review, training and analysis")
+    parser.add_argument("command", choices=["gallery", "split", "train", "validate", "test", "predict", "compare"],
+                        help="train runs training, confidence selection on validation, then test")
+    parser.add_argument("--confidence", type=float, help="Confidence for validation or prediction")
+    parser.add_argument("--select-confidence", action="store_true", help="Choose confidence by F1 on validation")
+    parser.add_argument("--pretrained", action="store_true", help="Predict with the original OBB model")
+    parser.add_argument("--against", help="Other run name for a test comparison")
+    args = parser.parse_args()
+    if args.select_confidence and args.command != "validate":
+        parser.error("Use --select-confidence with validate.")
+    config = yaml.safe_load((ROOT / "obb.yaml").read_text())
+    batches, classes = config["batches"], config["classes"]
+    if not batches or len(set(batches)) != len(batches) or any(
+            not isinstance(b, str) or not b or Path(b).name != b or b in (".", "..") for b in batches):
+        parser.error("Choose one or more different batch folder names in obb.yaml.")
+    if not classes or len(set(classes)) != len(classes) or set(classes) - {"barcode", "label", "parcel"}:
+        parser.error("Choose any non-empty subset of barcode, label and parcel in obb.yaml.")
+    run = config["run_name"]
+    if not isinstance(run, str) or not run or Path(run).name != run or run in (".", ".."):
+        parser.error("run_name must be a simple folder name.")
+    dataset_name = config["dataset_name"]
+    if not isinstance(dataset_name, str) or not dataset_name or Path(dataset_name).name != dataset_name or dataset_name in (".", ".."):
+        parser.error("dataset_name must be a simple folder name.")
+    data = ROOT / "data/output/obb/datasets" / dataset_name
+    output = ROOT / "data/output/obb" / run
+    model = output / "training/weights/best.pt"
+    source = lambda batch: ROOT / "data/raw" / batch
+    annotations = lambda batch: ROOT / "data/annotated" / batch / "obb/annotations.json"
+
+    if args.command == "gallery":
+        from src.obb_gallery import build_gallery
+        for batch in batches:
+            # Draw copies next to the new OBB JSON. Clean photos remain in raw/.
+            build_gallery(source(batch), annotations(batch), ROOT / "tmp/obb_review" / batch,
+                          annotations(batch).parent)
+        return
+
+    if args.command == "compare":
+        other = args.against
+        if not other or Path(other).name != other or other in (".", "..") or other == run:
+            parser.error("Use compare --against OTHER_RUN with a different simple run name.")
+        reports = [json.loads((ROOT / "data/output/obb" / name / "test/analysis.json").read_text())
+                   for name in (run, other)]
+        if (any(r.get("split") != "test" for r in reports)
+                or reports[0]["provenance"]["dataset_sha256"] != reports[1]["provenance"]["dataset_sha256"]
+                or reports[0]["iou"] != reports[1]["iou"]
+                or set(reports[0]["classes"]) != set(reports[1]["classes"])):
+            raise ValueError("Compare only test reports from the same frozen dataset, classes and IoU threshold.")
+        rows = []
+        for name, report in zip((run, other), reports):
+            for cls, values in report["classes"].items():
+                tp, fp, fn = (values[k] for k in ("tp", "fp", "fn"))
+                precision = tp / (tp + fp) if tp + fp else 0
+                recall = tp / (tp + fn) if tp + fn else 0
+                f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0
+                rows.append(f"<tr><td>{html.escape(name)}</td><td>{html.escape(cls)}</td><td>{report['confidence']:.3f}</td><td>{tp}</td><td>{fp}</td><td>{fn}</td><td>{precision:.3f}</td><td>{recall:.3f}</td><td>{f1:.3f}</td></tr>")
+        target = output / f"comparison_{other}" / "index.html"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('<!doctype html><meta charset="utf-8"><title>OBB model comparison</title>'
+                          '<h1>OBB test comparison</h1><p>Same frozen test dataset. Confidence is fixed during each model’s validation and reused for its test. '
+                          'Counts use exact oriented polygon IoU.</p><table border="1" cellpadding="6"><tr><th>Run</th><th>Class</th><th>Confidence</th><th>TP</th><th>FP</th><th>FN</th><th>Precision</th><th>Recall</th><th>F1</th></tr>'
+                          + ''.join(rows) + '</table>', encoding="utf-8")
+        print(f"Saved {target}")
+        return
+
+    if args.command in ("train", "validate", "test") and (data / "split.json").is_file():
+        split_info = json.loads((data / "split.json").read_text())
+        expected_sources = [{"raw": str(source(batch).resolve()), "annotations": str(annotations(batch).resolve()),
+                             "annotation_sha256": hashlib.sha256(annotations(batch).read_bytes()).hexdigest()}
+                            for batch in batches]
+        if split_info.get("sources") != expected_sources or split_info.get("classes") != classes:
+            raise ValueError("Batches, classes or annotations changed after splitting. Choose a new dataset_name and split again.")
+
+    def run_stage(stage, arguments):
+        command = [sys.executable, "-m", "src.obb_workflow", stage, *arguments]
+        if stage != "split":
+            command += ["--device", str(config["device"]), "--imgsz", str(config["imgsz"])]
+        result = subprocess.run(command, cwd=ROOT, check=False)
+        if result.returncode:
+            raise SystemExit(result.returncode)
+
+    def evaluate(stage, select_confidence=False):
+        arguments = ["--weights", str(model), "--dataset", str(data), "--output", str(output / stage)]
+        if stage == "val":
+            confidence = config["confidence"] if args.confidence is None else args.confidence
+            arguments += ["--confidence", str(confidence), "--iou", str(config["iou"])]
+            if select_confidence:
+                arguments.append("--select-confidence")
+        else:
+            # The test stage checks the weights and split before reading the saved thresholds.
+            arguments += ["--threshold-from", str(output / "val/analysis.json")]
+        run_stage(stage, arguments)
+
+    if args.command == "split":
+        arguments = ["--dataset", str(data), "--seed", str(config["seed"]), "--classes", *classes]
+        if config.get("split_by_recording", False):
+            arguments.append("--split-by-recording")
+        for batch in batches:
+            arguments += ["--batch", str(source(batch)), str(annotations(batch))]
+        run_stage("split", arguments)
+    elif args.command == "train":
+        for stage in ("training", "val", "test"):
+            if (output / stage).exists():
+                parser.error(f"Results already exist in {output / stage}. Choose a new run_name in obb.yaml.")
+        train = config["training"]
+        run_stage("train", ["--weights", str(ROOT / config["weights"]), "--dataset", str(data),
+                            "--output", str(output / "training"), "--epochs", str(train["epochs"]),
+                            "--batch", str(train["batch"]), "--patience", str(train["patience"])])
+        print("Training finished. Selecting confidence on the validation set.", flush=True)
+        evaluate("val", select_confidence=True)
+        print("Validation finished. Testing with the saved thresholds.", flush=True)
+        evaluate("test")
+    elif args.command == "validate":
+        evaluate("val", select_confidence=args.select_confidence)
+    elif args.command == "test":
+        evaluate("test")
+    else:
+        if len(batches) != 1:
+            parser.error("For prediction, select one batch in obb.yaml.")
+        weights = ROOT / config["weights"] if args.pretrained else model
+        if args.pretrained:
+            print("The pretrained OBB model uses aerial-image classes, not our three classes.", flush=True)
+        confidence = config["confidence"] if args.confidence is None else args.confidence
+        run_stage("predict", ["--weights", str(weights), "--source", str(source(batches[0])),
+                              "--output", str(output / ("pretrained_predictions" if args.pretrained else "predictions")),
+                              "--confidence", str(confidence)])
+
+
+if __name__ == "__main__":
+    main()

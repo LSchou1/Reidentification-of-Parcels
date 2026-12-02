@@ -16,7 +16,7 @@ import yaml
 from src.barcode_dataset import dataset_summary
 from src.setup_barcode_model import sha256
 from src.train_barcodes import run_training
-from src.workflow_data import dataset_directory, frozen_dataset, group_counts, prepare_photos, save_json, split_photos
+from src.workflow_data import combine_batches, dataset_directory, frozen_dataset, group_counts, prepare_photos, save_json, split_photos
 from src.workflow_models import model_files
 from src.workflow_reports import analysis_request, comparison_report, inspect_batch, run_analysis, write_output_index
 
@@ -66,7 +66,7 @@ def read_config(path):
 
 
 def batch_configs(config):
-    """Make one ordinary configuration per batch; never mix their datasets."""
+    """Find each batch's raw photos, coordinate JSON and temporary split."""
     paths = ("input", "annotations", "output", "temporary")
     if "batches" not in config:
         # Older configs with four explicit batch paths still work.
@@ -83,6 +83,27 @@ def batch_configs(config):
     return [{**config, "batch": name,
              **{key: str(Path(config[key].replace("{batch}", name)).resolve()) for key in paths}}
             for name in batches]
+
+
+def model_config(config):
+    """Several selected batches feed ONE training run and ONE saved model."""
+    batches = batch_configs(config)
+    if len(batches) == 1:
+        return batches[0]  # Keep existing single-batch models/reports usable.
+    if "combined" in config["batches"]:
+        raise ValueError("combined is reserved for the shared model's output folder.")
+    return {**config, "batch": "combined", "source_batches": sorted(batches, key=lambda b: b["batch"]),
+            "output": config["output"].replace("{batch}", "combined"),
+            "temporary": str(Path(config["temporary"].replace("{batch}", "combined")) / config["run_name"])}
+
+
+def split_selected(config):
+    """Reuse each batch's frozen split, then combine matching partitions."""
+    if "source_batches" in config:
+        return combine_batches(config["source_batches"], config["temporary"], config["output"],
+                               config["split"], config["seed"], config["classes"], config["split_mode"], config["run_name"])
+    return split_photos(config["input"], config["annotations"], config["temporary"], config["output"],
+                        config["split"], config["seed"], config["classes"], config["split_mode"])
 
 
 def run_directory(config):
@@ -171,33 +192,37 @@ def main(argv=None):
         ("status", "Show active classes, dataset and result locations."),
     ]:
         commands.add_parser(name, help=help_text)
-    inspection = commands.add_parser("inspect", help="Pretrained detection and HTML analysis of the annotated batch; no split or training.")
+    inspection = commands.add_parser("inspect", help="Detection and HTML analysis using the baseline or saved --weights; no training.")
     inspection.add_argument("--confidence", type=float, help="Fixed confidence for this inspection only; defaults to workflow.yaml.")
+    inspection.add_argument("--weights", type=Path, help="Use a trained best.pt instead of the pretrained baseline.")
     training = commands.add_parser("train", help="Explicit supervised fine-tuning; never runs during inference.")
     training.add_argument("--dry-run", action="store_true", help="Check the training recipe without loading/training a model.")
     args = parser.parse_args(argv)
     try:
-        # The same command runs once per selected batch, in the listed order.
-        for config in batch_configs(read_config(args.config)):
+        settings = read_config(args.config)
+        # Annotation and quick inspection stay per batch. Model stages run ONCE.
+        selected = batch_configs(settings) if args.command in {"prepare", "inspect"} else [model_config(settings)]
+        for config in selected:
             if "batch" in config:
-                print(f"Batch: {config['batch']}", flush=True)
+                names = ", ".join(b["batch"] for b in config["source_batches"]) if "source_batches" in config else config["batch"]
+                print(f"Selected data: {names}", flush=True)
             if config["split_mode"] == "exploratory" and args.command not in {"prepare", "inspect"}:
                 print("Image-based split: different pictures of the same parcels are allowed; exact duplicates stay together.", flush=True)
             root = run_directory(config)
             if args.command in {"baseline", "train", "validate", "test", "compare"}:
                 # Deleting tmp is safe: rebuild the same frozen view before using it.
-                if not (dataset_directory(config["temporary"], config["classes"], config.get("split_mode", "grouped")) / "data.yaml").exists():
-                    split_photos(config["input"], config["annotations"], config["temporary"], config["output"], config["split"], config["seed"], config["classes"], config["split_mode"])
+                if "source_batches" in config or not (dataset_directory(config["temporary"], config["classes"], config.get("split_mode", "grouped")) / "data.yaml").exists():
+                    split_selected(config)
             if args.command == "prepare":
                 result = prepare_photos(config["input"], config["annotations"], config["temporary"], MASTER_CLASSES)
                 print(json.dumps(result, indent=2))
                 print("Next: finish and review annotations.json, then run split. Physical group IDs are only required in grouped mode.")
             elif args.command == "split":
-                print(json.dumps(split_photos(config["input"], config["annotations"], config["temporary"], config["output"], config["split"], config["seed"], config["classes"], config["split_mode"]), indent=2))
+                print(json.dumps(split_selected(config), indent=2))
             elif args.command == "baseline":
                 run_analysis(config, root, "baseline", "val")
             elif args.command == "inspect":
-                inspect_batch(config, args.confidence)
+                inspect_batch(config, args.confidence, args.weights)
             elif args.command == "train":
                 train(config, args.dry_run)
             elif args.command == "validate":
@@ -209,7 +234,9 @@ def main(argv=None):
                 print(f"Comparison: {comparison_report(root)}")
             else:
                 print(f"Active classes: {', '.join(config['classes'])}")
-                print(f"Raw photos: {config['input']}\nAnnotations: {config['annotations']}\nResults: {root}")
+                for batch in config.get("source_batches", [config]):
+                    print(f"Raw photos: {batch['input']}\nAnnotations: {batch['annotations']}")
+                print(f"One model and analysis: {root}")
                 if (dataset_directory(config["temporary"], config["classes"], config.get("split_mode", "grouped")) / "data.yaml").is_file():
                     dataset, _ = frozen_dataset(config["temporary"], config["classes"], config.get("split_mode", "grouped"))
                     print(json.dumps(dataset_summary(dataset), indent=2))

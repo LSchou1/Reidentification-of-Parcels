@@ -89,7 +89,7 @@ def main(argv=None):
     train.add_argument("--data", type=Path, required=True)
     train.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
     train.add_argument("--output", type=Path, default=ROOT / "data/output/next_batch/experiments/manual_training")
-    train.add_argument("--epochs", type=int, default=100)
+    train.add_argument("--epochs", type=int, default=30)
     train.add_argument("--imgsz", type=int, default=1280)
     train.add_argument("--batch", type=int, default=4)
     train.add_argument("--device", default="cpu", help="cpu, mps, or a CUDA device such as 0.")

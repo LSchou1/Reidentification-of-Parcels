@@ -182,7 +182,7 @@ def dataset_directory(temporary, classes, split_mode="grouped"):
     return root / "_".join(classes)
 
 
-def split_photos(source, annotations, temporary, output, ratios, seed, classes=None, split_mode="grouped"):
+def split_photos(source, annotations, temporary, output, ratios, seed, classes=None, split_mode="grouped", require_classes=True):
     """Copy reviewed images/boxes into a new, fixed train/validation/test dataset."""
     if split_mode not in ("grouped", "exploratory"):
         raise ValueError("split_mode must be grouped or exploratory.")
@@ -250,7 +250,9 @@ def split_photos(source, annotations, temporary, output, ratios, seed, classes=N
     if plan_path.exists() and json.loads(plan_path.read_text()) != plan:
         raise ValueError("Photos, annotations, grouping, ratios or seed changed after the split was frozen. Use a new batch; class toggles can reuse the existing plan.")
     if destination.exists():
-        frozen_dataset(temporary, classes, split_mode)
+        checked, _ = frozen_dataset(temporary, classes, split_mode)
+        if require_classes:
+            require_training_classes(checked)
         return json.loads((destination / "split_manifest.json").read_text())["summary"]
     manifest = {"seed": seed, "requested_group_ratios": ratios, "classes": classes,
                 "images": [], "groups": counts}
@@ -296,12 +298,108 @@ def split_photos(source, annotations, temporary, output, ratios, seed, classes=N
             writer.writerow(["image", "group"])
             writer.writerows(group_rows)
         checked = check_dataset(staging / "data.yaml", required=("train", "val", "test"))
-        train_classes = {a["class"] for s in checked["splits"]["train"] for a in s["annotations"]}
-        if train_classes != set(checked["names"]):
-            raise ValueError("The training split lacks a configured class. Add independent groups with that class, or try another seed before freezing the split.")
+        if require_classes:
+            require_training_classes(checked)
         manifest["summary"] = dataset_summary(checked)
         manifest["data_sha256"] = sha256(staging / "data.yaml")
         manifest["groups_sha256"] = sha256(staging / "groups.csv")
+        save_json(staging / "split_manifest.json", manifest)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        staging.rename(destination)
+        save_json(plan_path, plan)
+    return manifest["summary"]
+
+
+def require_training_classes(dataset):
+    """All enabled classes need examples in the data that trains the ONE model."""
+    present = {a["class"] for s in dataset["splits"]["train"] for a in s["annotations"]}
+    if present != set(dataset["names"]):
+        raise ValueError("The training split lacks a configured class. Add independent groups with that class, or try another seed before freezing the split.")
+
+
+def combine_batches(batches, temporary, output, ratios, seed, classes, split_mode, run_name):
+    """Join train with train, val with val and test with test. Never reshuffle them.
+
+    Raw photos and annotation JSON stay in their batch folders. Only generated
+    YOLO copies go into tmp/. Existing first-batch test images stay test images.
+    """
+    temporary, output = Path(temporary), Path(output)
+    sources, records, rows, assignments = {}, [], [], {}
+    manifests, source_files = {}, {}
+    plan_name = "dataset_split_exploratory.json" if split_mode == "exploratory" else "dataset_split.json"
+    for batch in batches:
+        name = batch["batch"]
+        # A single batch may lack a class; the combined training set must have it.
+        split_photos(batch["input"], batch["annotations"], batch["temporary"], batch["output"],
+                     ratios, seed, classes, split_mode, require_classes=False)
+        folder = dataset_directory(batch["temporary"], classes, split_mode)
+        manifest_path = folder / "split_manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifests[name] = sha256(manifest_path)
+        sources[name] = sha256(Path(batch["output"]) / plan_name)
+        coordinates = json.loads((Path(batch["annotations"]) / "annotations.json").read_text())
+        prepared = json.loads((Path(batch["temporary"]) / "preparation.json").read_text())
+        for record in prepared["images"]:
+            image = f"{name}/{record['image']}"
+            records.append({**record, "image": image})
+            rows.append({"image": image, "group": image if split_mode == "exploratory" else coordinates[record["image"]].get("group", "")})
+        for record in manifest["images"]:
+            # Strip images/<split>/, then prefix the batch to avoid name collisions.
+            image = f"{name}/{Path(record['image']).relative_to('images/' + record['split']).as_posix()}"
+            assignments[image] = record["split"]
+            source_files[image] = folder / record["image"]
+
+    groups = related_groups(records, rows)
+    for group in groups:
+        if len({assignments[image] for image in group}) != 1:
+            raise ValueError("Data leakage between batches: identical photos or shared parcel groups occur in different frozen splits. Remove duplicate photos from the new batch or correct its groups; existing test photos must stay held out.")
+
+    # New selections use a new run_name; earlier experiments and splits stay intact.
+    plan = {"batches": sources, "seed": seed, "ratios": ratios, "split_mode": split_mode}
+    suffix = "_exploratory" if split_mode == "exploratory" else ""
+    plan_path = output / f"dataset_split_{run_name}{suffix}.json"
+    if plan_path.exists() and json.loads(plan_path.read_text()) != plan:
+        raise ValueError("Selected batches or split settings changed. Choose a new run_name.")
+    destination = dataset_directory(temporary, classes, split_mode)
+    if destination.exists():
+        dataset, _ = frozen_dataset(temporary, classes, split_mode)
+        if json.loads((destination / "split_manifest.json").read_text())["source_manifests"] != manifests:
+            raise ValueError("A source batch changed. Choose a new run_name.")
+        require_training_classes(dataset)
+        return dataset_summary(dataset)
+
+    temporary.mkdir(parents=True, exist_ok=True)
+    manifest = {"classes": classes, "seed": seed, "split_mode": split_mode,
+                "batches": list(sources), "source_manifests": manifests, "images": [],
+                "groups": {split: 0 for split in ("train", "val", "test")}}
+    with tempfile.TemporaryDirectory(dir=temporary, prefix="combine_") as staging_parent:
+        staging = Path(staging_parent) / "dataset"
+        group_rows = []
+        for index, group in enumerate(groups):
+            split, group_id = assignments[group[0]], f"group_{index:05d}"
+            manifest["groups"][split] += 1
+            for image in group:
+                source = source_files[image]
+                target = staging / "images" / split / image
+                target.parent.mkdir(parents=True, exist_ok=True)
+                label_path(target).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+                shutil.copy2(label_path(source), label_path(target))
+                relative = target.relative_to(staging).as_posix()
+                group_rows.append((relative, group_id))
+                manifest["images"].append({"image": relative, "group": group_id, "split": split,
+                    "sha256": sha256(target), "annotation_sha256": sha256(label_path(target))})
+        data = {"path": ".", "names": dict(enumerate(classes)),
+                **{split: f"images/{split}" for split in ("train", "val", "test")}}
+        (staging / "data.yaml").write_text(yaml.safe_dump(data, sort_keys=False))
+        with (staging / "groups.csv").open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["image", "group"])
+            writer.writerows(group_rows)
+        dataset = check_dataset(staging / "data.yaml", required=("train", "val", "test"))
+        require_training_classes(dataset)
+        manifest.update(summary=dataset_summary(dataset), data_sha256=sha256(staging / "data.yaml"),
+                        groups_sha256=sha256(staging / "groups.csv"))
         save_json(staging / "split_manifest.json", manifest)
         destination.parent.mkdir(parents=True, exist_ok=True)
         staging.rename(destination)

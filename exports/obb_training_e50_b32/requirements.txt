@@ -1,0 +1,8 @@
+# Install CUDA-enabled torch and torchvision separately first; see GUIDE.md.
+ultralytics==8.4.115
+numpy==2.2.6
+opencv-python==4.11.0.86
+scipy==1.15.3
+matplotlib==3.10.3
+pandas==2.3.0
+PyYAML==6.0.3

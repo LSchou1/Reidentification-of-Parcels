@@ -13,7 +13,7 @@ import yaml
 
 from src.barcode_dataset import check_dataset, initialize, label_path, read_annotations, import_coco
 from src.detect_barcodes import label_records, process_image
-from src.evaluate_barcodes import evaluate, iou, join_predictions, predict_samples, main as evaluate_main
+from src.evaluate_barcodes import evaluate, iou, join_predictions, predict_samples, write_report, main as evaluate_main
 from src.train_barcodes import run_training
 
 
@@ -113,6 +113,25 @@ def test_duplicate_predictions_and_misses_have_known_metrics():
     assert result["overall"] == {"tp": 1, "fp": 1, "fn": 1, "precision": 0.5, "recall": 0.5, "f1": 0.5}
     assert result["confusion_matrix"] == [[1, 1], [1, 0]]
     assert result["map50"] == pytest.approx(51 / 101)
+
+
+@pytest.mark.parametrize("class_name", ["barcode", "label", "parcel"])
+def test_html_counts_correct_matches_when_prediction_and_reference_counts_are_equal(tmp_path, class_name):
+    image = tmp_path / "parcels.png"
+    assert cv2.imwrite(str(image), np.full((100, 180, 3), 170, np.uint8))
+    references = [box(class_name, xyxy=[i * 25, 0, i * 25 + 20, 20]) for i in range(6)]
+    predictions = [{**reference, "confidence": 0.9} for reference in references[:5]]
+    # Six boxes are predicted, but the last one misses every real parcel.
+    predictions.append(box(class_name, 0.8, [0, 50, 20, 70]))
+    samples = [{"image": image.name, "path": image, "annotations": references, "predictions": predictions}]
+    result = evaluate(samples, ["barcode", "label", "parcel"])
+    assert {key: result["overall"][key] for key in ("tp", "fp", "fn")} == {"tp": 5, "fp": 1, "fn": 1}
+
+    write_report(result, samples, tmp_path / "report")
+    page = (tmp_path / "report/index.html").read_text()
+    assert f'{class_name}: 5/6 korrekt fundet · falske: 1 · oversete: 1 · modelbokse: 6' in page
+    assert f'{class_name}: 6/6' not in page
+    assert '<th>Modelbokse</th>' in page
 
 
 def test_iou_uses_intersection_over_union():

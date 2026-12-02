@@ -21,6 +21,8 @@ def write_output_index(config):
     links = []
     if (output / "inference/index.html").is_file():
         links.append(("Pretrained inference and annotation analysis", "inference/index.html"))
+    if (output / "inference_trained/index.html").is_file():
+        links.append(("Trained model on this batch — pictures and analysis", "inference_trained/index.html"))
     runs = [*(output / "experiments").glob("*/*"), *(output / "experiments").glob("*/*/exploratory")]
     for run in sorted(runs):
         if not run.is_dir():
@@ -36,10 +38,9 @@ def write_output_index(config):
             notice = '<p><strong>Image-based split: different pictures of the same parcels may occur in train/val/test.</strong></p>' if run.name == "exploratory" else ''
             (run / "index.html").write_text(f'<!doctype html><meta charset="utf-8"><title>Experiment</title><h1>{html.escape(title)}</h1>{notice}<ul>{items}</ul>')
             links.append((title, (run / "index.html").relative_to(output).as_posix()))
-    if (output / "dataset_split.json").exists():
-        links.append(("Fixed dataset split", "dataset_split.json"))
-    if (output / "dataset_split_exploratory.json").exists():
-        links.append(("Fixed exploratory image split — familiar parcels", "dataset_split_exploratory.json"))
+    for plan in sorted(output.glob("dataset_split*.json")):
+        label = "Fixed exploratory image split — familiar parcels" if "exploratory" in plan.stem else "Fixed dataset split"
+        links.append((label + f" ({plan.stem})", plan.name))
     items = "".join(f'<li><a href="{html.escape(path)}">{html.escape(label)}</a></li>' for label, path in links)
     (output / "index.html").write_text(f'<!doctype html><meta charset="utf-8"><title>Batch results</title><h1>{html.escape(output.name)} — results</h1><ul>{items}</ul><p>Temporary previews and generated training copies are stored separately in tmp/.</p>')
 
@@ -131,8 +132,8 @@ def finish_report(result, output):
     save_json(output / "complete.json", {"evaluation_sha256": sha256(output / "evaluation.json")})
 
 
-def inspect_batch(config, confidence=None):
-    """Show all configured classes and their measured quality before splitting.
+def inspect_batch(config, confidence=None, trained_weights=None):
+    """Run the baseline or a saved model on another annotated batch.
 
     This is an exploratory report, never the held-out test or validation report.
     Cache model predictions so changing the display threshold needs no ML rerun.
@@ -142,8 +143,9 @@ def inspect_batch(config, confidence=None):
     threshold = config["confidence"] if confidence is None else confidence
     if not config["prediction_floor"] <= threshold <= 1:
         raise ValueError("Inspection confidence must be between prediction_floor and 1.")
-    output = Path(config["output"]) / "inference"
-    request = {"classes": names, "weights": model_files(config, "baseline"),
+    kind = "finetuned" if trained_weights is not None else "baseline"
+    output = Path(config["output"]) / ("inference_trained" if trained_weights is not None else "inference")
+    request = {"classes": names, "weights": model_files(config, kind, trained_weights),
                "settings": {key: config[key] for key in ("prediction_floor", "imgsz", "nms_iou", "device")},
                "image_hashes": {s["image"]: s["sha256"] for s in samples}}
     request_path, predictions_path = output / "request.json", output / "predictions.json"
@@ -152,23 +154,25 @@ def inspect_batch(config, confidence=None):
         print("Reusing saved predictions; rebuilding the HTML analysis.", flush=True)
         predictions = json.loads(predictions_path.read_text())
     else:
-        predictions = predict_boxes(samples, names, config, "baseline")
+        predictions = (predict_boxes(samples, names, config, kind, trained_weights) if trained_weights is not None
+                       else predict_boxes(samples, names, config, kind))
         save_json(predictions_path, predictions)
         save_json(request_path, request)
     joined = join_predictions(samples, predictions, names)
     result = evaluate(joined, names, threshold, config["iou"], config["prediction_floor"])
     result.update({"created_at": datetime.now(timezone.utc).isoformat(),
                    "split": "unsplit annotated batch — exploratory inspection",
-                   "purpose": "annotated_batch_inspection", "model": predictions["model"],
+                   "purpose": "trained_batch_inspection" if trained_weights is not None else "annotated_batch_inspection", "model": predictions["model"],
                    "dataset": {"names": names, "images": len(samples)},
                    "image_hashes": request["image_hashes"],
                    "annotations_sha256": sha256(Path(config["annotations"]) / "annotations.json"),
                    "workflow": {"request": request, "threshold_source": "fixed inspection confidence"}})
     result["notes"][0:0] = [
-        "Exploratory pretrained inference on the whole annotated batch. No training, checkpoint selection or automatic threshold selection was performed.",
-        "These are not held-out test results. Related photos may repeat the same parcels; the image count is not the number of independent examples.",
+        f"Whole-batch inference using the {'selected trained checkpoint' if trained_weights is not None else 'pretrained baseline'}. No training or automatic threshold selection was performed on this batch.",
+        "This report evaluates the whole batch, rather than only its designated test partition. Related photos may repeat the same parcels.",
         "Confidence is fixed for this inspection only. Future validation/test settings in workflow.yaml are unchanged.",
         "All active classes are evaluated, including missed parcels. Predictions are compared with the final reviewed JSON, using clean raw photos.",
+        "Label includes shipping labels and test/dimension/weight stickers. All are reference objects for the same label class.",
         "This report evaluates bounding boxes. It does not decode barcode payloads.",
     ]
     if predictions["settings"].get("cap_reached_images"):
@@ -232,6 +236,7 @@ def run_analysis(config, run_root, kind, split, trained_weights=None):
                                 "threshold_source": "validation" if split == "test" else "validation selection"}})
     result["notes"][0:0] = [
         "Active classes: " + ", ".join(dataset["names"]) + ". Results are shown separately for each class.",
+        "Label includes shipping labels and test/dimension/weight stickers.",
         ("Image-based split: different pictures of the same parcels may occur in train/val/test; exact duplicate pixels stay together."
          if mode == "exploratory" else "Split groups use physical parcel/recording IDs and duplicate pixels, never visual similarity or unverified barcode content."),
         "Validation results are used for model/threshold selection and can be optimistic. Test images are held out of weight updates and selection; the split design determines whether physical parcels are also held out.",
@@ -241,6 +246,8 @@ def run_analysis(config, run_root, kind, split, trained_weights=None):
         "CSV exports: metrics.csv and detections.csv (TP/FP/FN). associations.json links predicted barcode/label centers to predicted parcels; ambiguous matches remain unassigned.",
         f"Inference used NMS IoU {config['nms_iou']}, image size {config['imgsz']} and a limit of 300 detections per model per image.",
     ]
+    if "source_batches" in config:
+        result["notes"].insert(0, "One shared model. Selected batches: " + ", ".join(b["batch"] for b in config["source_batches"]) + ". Original train/val/test assignments were preserved.")
     for name in dataset["names"]:
         if not any(a["class"] == name for sample in samples for a in sample["annotations"]):
             result["notes"].append(f"No {name} reference objects in this split. Its AP is undefined; do not infer class quality from this split.")

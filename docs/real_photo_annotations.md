@@ -1,15 +1,17 @@
-# Earlier 23-photo development collection
+# Earlier 23-photo collection
 
-Originals are in `data/raw/real_photos/`. Pictures with reference boxes and one
+Originals are in `data/raw/real_photos/`. Reference pictures and one
 `annotations.json` are in `data/annotated/real_photos/`.
 
-This earlier collection was annotated for barcode and shipping-label detection.
-It has no parcel annotation field: missing parcel boxes must not be treated as
-reviewed negative examples. It remains development material, not an independent
-three-class train/validation/test benchmark. All photos retain the group
-`development_collection_23`.
+All 23 photos are reviewed for the three classes: 31 parcel boxes, 27 barcode
+boxes and 18 label boxes. `label` includes whole shipping labels and
+test/dimension/weight stickers. Eight previously excluded sticker boxes were
+moved into `label`, preserving their coordinates and the frozen image split.
 
-Current coordinate records use the same filename-keyed pixel format as the new
-batch. Earlier policies, detailed review records, exports and reports are kept
-in `tmp/archive/20261117/`. The active project does not depend on those backups.
-See `docs/simple_workflow.md` for the current data layout and commands.
+Collection group IDs remain `development_collection_23`. Current exploratory
+splitting allows different views of familiar parcels in different sets. These
+photos are not evidence of independent physical parcel identities.
+
+The pre-correction JSON, plans and generated datasets are backed up in
+`tmp/label_policy_update/before/real_photos/`. Earlier reports used the narrower
+shipping-only label definition. See `docs/simple_workflow.md` for current commands.

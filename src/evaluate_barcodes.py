@@ -290,15 +290,20 @@ def write_report(result, samples, output):
                              f'<td>{match["annotation_index"] + 1}</td><td>{html.escape(match["class"])}</td>'
                              f'<td>{match["confidence"]:.3f}</td><td>{match["iou"]:.3f}</td></tr>'
                              for match in detail["match_details"])
-        match_table = ('<table><tr><th>Fund</th><th>Reference</th><th>Klasse</th><th>Confidence</th><th>IoU</th></tr>'
+        match_table = ('<table><tr><th>Modelboks</th><th>Reference</th><th>Klasse</th><th>Confidence</th><th>IoU</th></tr>'
                        + match_rows + '</table>') if match_rows else '<p>Ingen korrekte match ved de valgte grænser.</p>'
-        class_counts = ' · '.join(
-            f'{html.escape(name)}: {sum(p["class"] == name for p in detail["predictions"])} fund / '
-            f'{sum(a["class"] == name for a in detail["annotations"])} reference'
-            for name in labels[:-1])
+        class_counts = []
+        for class_name in labels[:-1]:
+            # Count correct matches, not just model boxes: a box can be false.
+            correct = sum(match["class"] == class_name for match in detail["match_details"])
+            references = sum(a["class"] == class_name for a in detail["annotations"])
+            predicted = sum(p["class"] == class_name for p in detail["predictions"])
+            class_counts.append(f'<p>{html.escape(class_name)}: {correct}/{references} korrekt fundet · '
+                                f'falske: {predicted - correct} · oversete: {references - correct} · '
+                                f'modelbokse: {predicted}</p>')
         gallery.append(f'<article><p>{html.escape(sample["image"])} · '
                        f'{len(detail["false_predictions"])} falske · {len(detail["missed_annotations"])} oversete</p>'
-                       f'<p>{class_counts}</p><a href="{name}"><img loading="lazy" src="{name}" '
+                       f'{"".join(class_counts)}<a href="{name}"><img loading="lazy" src="{name}" '
                        f'alt="Reference og modelbokse på {html.escape(sample["image"], quote=True)}"></a>{match_table}</article>')
     rows = []
     for name, values in {"Samlet": result["overall"], **result["per_class"]}.items():
@@ -318,6 +323,10 @@ def write_report(result, samples, output):
         demonstration = ('<p class="notice"><strong>Indledende analyse af hele det annoterede batch.</strong> '
                          'Fortrænede modeller; ingen træning. Billederne er endnu ikke opdelt i train/val/test. '
                          'Disse tal er derfor ikke en endelig testmåling. Confidence er fast valgt til denne visning.</p>')
+    if result.get("purpose") in {"trained_batch_inspection", "trained_model_cross_batch_evaluation"}:
+        demonstration = ('<p class="notice"><strong>Gemt trænet model på hele dette batch.</strong> '
+                         'Denne kørsel udfører inferens og analyse; den træner ikke modellen på billederne. '
+                         'Der anvendes det valgte checkpoint og en fast confidencegrænse.</p>')
     if result.get("purpose") == "exploratory_frame_split":
         demonstration = ('<p class="notice"><strong>Exploratory experiment on familiar parcels.</strong> '
                          'Forskellige billeder af samme pakker kan forekomme i train/val/test. '
@@ -334,7 +343,7 @@ def write_report(result, samples, output):
             f'<p>{len(samples)} billeder · Aktive klasser: {html.escape(", ".join(labels[:-1]))}.</p>'
             f'<p>Datasplit: {html.escape(result.get("split", "ukendt"))}. {ap_text}.</p>'
             f'<p>Confidencegrænse: {result["settings"]["confidence"]:.6g} · IoU-grænse: {result["settings"]["iou"]:.2f}.</p>'
-            '<div class="table-scroll"><table><tr><th>Klasse</th><th>Reference</th><th>Fund</th><th>TP</th><th>FP</th><th>FN</th><th>Precision</th><th>Recall</th><th>F1</th><th>Gns. IoU (korrekte match)</th><th>AP50</th><th>AP50–95</th></tr>'
+            '<div class="table-scroll"><table><tr><th>Klasse</th><th>Reference</th><th>Modelbokse</th><th>TP</th><th>FP</th><th>FN</th><th>Precision</th><th>Recall</th><th>F1</th><th>Gns. IoU (korrekte match)</th><th>AP50</th><th>AP50–95</th></tr>'
             + ''.join(rows) + '</table></div><p>IoU = overlapareal / samlet areal (intersection / union). '
             'Precision = TP / (TP + FP). Recall = TP / (TP + FN). '
             'Gennemsnitlig IoU gælder kun korrekt matchede bokse; uden match vises —. '
@@ -346,6 +355,8 @@ def write_report(result, samples, output):
             'background-rækken viser falske fund. Der beregnes ingen TN eller almindelig accuracy.</p><ul>'
             + ''.join(f'<li>{html.escape(note)}</li>' for note in result["notes"])
             + '</ul><p>Blå bokse: reference. Grøn: korrekt fund. Rød: forkert fund. En reference uden korrekt fund er overset.</p>'
+            '<p>Korrekt fundet kræver samme klasse og IoU mindst lig den valgte grænse. '
+            'Hver reference kan kun matches én gang. Modelbokse omfatter både korrekte og falske fund.</p>'
             '<p><a href="evaluation.json">Alle tal og indstillinger</a></p><div class="grid">' + ''.join(gallery) + '</div></html>')
     (output / "index.html").write_text(page, encoding="utf-8")
     (output / "evaluation.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

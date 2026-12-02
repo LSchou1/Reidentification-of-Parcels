@@ -13,7 +13,7 @@ from src.barcode_dataset import EXTENSIONS
 from src.workflow_reports import write_output_index
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
-CLASSES = {"b": (0, "barcode", "#25b9ff"), "l": (1, "shipping label", "#39d879"), "p": (2, "parcel", "#ff5757")}
+CLASSES = {"b": (0, "barcode", "#25b9ff"), "l": (1, "label", "#39d879"), "p": (2, "parcel", "#ff5757")}
 
 
 def draw_review(image_path, annotation, thumb_path, marked_path):
@@ -23,9 +23,6 @@ def draw_review(image_path, annotation, thumb_path, marked_path):
         for box in annotation.get(key, []):
             draw.rectangle(tuple(box), outline=color, width=7)
             draw.text((box[0] + 3, box[1] + 3), label, fill=color, stroke_width=2, stroke_fill="black")
-    for box in annotation.get("e", []):
-        draw.rectangle(tuple(box), outline="#ffb82e", width=7)
-        draw.text((box[0] + 3, box[1] + 3), "excluded sticker", fill="#ffb82e", stroke_width=2, stroke_fill="black")
     image.save(marked_path, quality=92)
     image.thumbnail((900, 760))
     image.save(thumb_path, quality=88)
@@ -41,7 +38,7 @@ def export_gallery(settings):
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     records = json.loads((ROOT / "annotations.json").read_text())
     annotations = {name: {"b": record.get("barcode", []), "l": record.get("label", []),
-                         "p": record.get("parcel", []), "e": record.get("excluded", []),
+                         "p": record.get("parcel", []),
                          "note": record.get("note", "")} for name, record in records.items()}
     provenance_path = WORK_DIR / "review_provenance.json"
     provenance = json.loads(provenance_path.read_text()) if provenance_path.exists() else {}
@@ -76,9 +73,8 @@ def export_gallery(settings):
         note = ("Your corrected boxes were imported and preserved. Earlier assistant notes for this image have been superseded."
                 if key in user_corrected else ann.get("note", ""))
         if final_set:
-            note = "Final annotations supplied by you and saved unchanged. Earlier assistant review notes are historical."
-        excluded = len(ann.get("e", []))
-        html_rows.append(f'<article id="{key}"><h2>{key} <small>{path.name}</small></h2><a href="{marked_link}"><img src="{os.path.relpath(THUMB_DIR / thumb, REVIEW_DIR)}" onerror="this.onerror=null;this.src=&quot;{marked_link}&quot;" loading="lazy"></a><p>Parcels: {len(ann.get("p", []))} · Barcodes: {len(ann.get("b", []))} · Shipping labels: {len(ann.get("l", []))} · Excluded stickers: {excluded}</p><p>{html.escape(note)}</p><p><a href="{os.path.relpath(path, REVIEW_DIR)}">Clean image</a> · <a href="{marked_link}">Full-size annotated copy</a> · <button class="edit-image" data-key="{key}">Add or edit boxes</button></p></article>')
+            note = "User-reviewed box coordinates. Labels include shipping labels and test/dimension/weight stickers. Earlier review notes are historical."
+        html_rows.append(f'<article id="{key}"><h2>{key} <small>{path.name}</small></h2><a href="{marked_link}"><img src="{os.path.relpath(THUMB_DIR / thumb, REVIEW_DIR)}" onerror="this.onerror=null;this.src=&quot;{marked_link}&quot;" loading="lazy"></a><p>Parcels: {len(ann.get("p", []))} · Barcodes: {len(ann.get("b", []))} · Labels: {len(ann.get("l", []))}</p><p>{html.escape(note)}</p><p><a href="{os.path.relpath(path, REVIEW_DIR)}">Clean image</a> · <a href="{marked_link}">Full-size annotated copy</a> · <button class="edit-image" data-key="{key}">Add or edit boxes</button></p></article>')
     editor_data = {}
     for path in files:
         name = path.relative_to(IMAGE_DIR).as_posix()
@@ -88,12 +84,12 @@ def export_gallery(settings):
         review_note = ("Your corrected boxes were imported and preserved. Earlier assistant notes for this image have been superseded."
                        if key in user_corrected else annotations[name].get("note", ""))
         if final_set:
-            review_note = "Final annotations supplied by you and saved unchanged. Earlier assistant review notes are historical."
+            review_note = "User-reviewed box coordinates. Labels include shipping labels and test/dimension/weight stickers. Earlier review notes are historical."
         editor_data[key] = {"src": f"{os.path.relpath(path, REVIEW_DIR)}", "width": w, "height": h, "filename": name, "record": records[name], "annotation": annotations[name], "review_note": review_note}
     embedded_data = json.dumps(editor_data, ensure_ascii=True).replace("</", "<\\/")
     (WORK_DIR / "annotations.coco.json").write_text(json.dumps(coco, indent=2) + "\n")
     page = '''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Incoming photo annotation review</title><style>
-body{font:16px system-ui;background:#10151b;color:#e8edf2;margin:24px}header{position:sticky;top:0;z-index:2;background:#10151bf2;padding:12px;border-bottom:1px solid #334}article{max-width:960px;margin:28px auto;padding:18px;background:#1b232c;border-radius:12px}article img{width:100%;height:auto}small{display:block;font-size:12px;overflow-wrap:anywhere;color:#9bb}a{color:#75c8ff}button,select{font:inherit;padding:8px 12px;border-radius:7px;border:1px solid #667;background:#263442;color:#fff;cursor:pointer}button:disabled{opacity:.5;cursor:default}.top-actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.hint{color:#c4d3df;font-size:14px}.editor{position:fixed;inset:0;z-index:5;background:#0c1117f5;overflow:auto;padding:18px}.editor[hidden]{display:none}.editor-head{position:sticky;top:-18px;background:#10151bf5;padding:12px 0;z-index:2}.controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.canvas-frame{position:relative;display:inline-block;line-height:0;margin-top:14px;max-width:100%}.canvas-frame img{display:block;max-width:min(100%,1200px);max-height:72vh;width:auto;height:auto;object-fit:contain}.canvas-frame canvas{position:absolute;inset:0;cursor:crosshair;touch-action:none}.box-list{max-width:1200px;line-height:1.8}.box-list button{padding:3px 8px;margin-left:8px}.box-row{cursor:pointer;padding:2px 6px}.box-row.selected{background:#314354;border-radius:5px}.status{color:#9fe3b0;min-height:1.5em}.class-b{color:#25b9ff}.class-l{color:#39d879}.class-p{color:#ff5757}.class-e{color:#ffb82e}
+body{font:16px system-ui;background:#10151b;color:#e8edf2;margin:24px}header{position:sticky;top:0;z-index:2;background:#10151bf2;padding:12px;border-bottom:1px solid #334}article{max-width:960px;margin:28px auto;padding:18px;background:#1b232c;border-radius:12px}article img{width:100%;height:auto}small{display:block;font-size:12px;overflow-wrap:anywhere;color:#9bb}a{color:#75c8ff}button,select{font:inherit;padding:8px 12px;border-radius:7px;border:1px solid #667;background:#263442;color:#fff;cursor:pointer}button:disabled{opacity:.5;cursor:default}.top-actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.hint{color:#c4d3df;font-size:14px}.editor{position:fixed;inset:0;z-index:5;background:#0c1117f5;overflow:auto;padding:18px}.editor[hidden]{display:none}.editor-head{position:sticky;top:-18px;background:#10151bf5;padding:12px 0;z-index:2}.controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.canvas-frame{position:relative;display:inline-block;line-height:0;margin-top:14px;max-width:100%}.canvas-frame img{display:block;max-width:min(100%,1200px);max-height:72vh;width:auto;height:auto;object-fit:contain}.canvas-frame canvas{position:absolute;inset:0;cursor:crosshair;touch-action:none}.box-list{max-width:1200px;line-height:1.8}.box-list button{padding:3px 8px;margin-left:8px}.box-row{cursor:pointer;padding:2px 6px}.box-row.selected{background:#314354;border-radius:5px}.status{color:#9fe3b0;min-height:1.5em}.class-b{color:#25b9ff}.class-l{color:#39d879}.class-p{color:#ff5757}
 /* The stage keeps a fixed size; the box list cannot shift it while dragging. */
 .editor{padding:0;overflow:hidden;display:flex;flex-direction:column;background:#0c1117}
 .editor-head{position:static;padding:12px 18px;flex:none;border-bottom:1px solid #334}
@@ -110,7 +106,7 @@ body{font:16px system-ui;background:#10151b;color:#e8edf2;margin:24px}header{pos
 button[aria-pressed="true"]{background:#23618d;border-color:#8ed1ff}
 @media(max-width:850px){.editor-workspace{grid-template-columns:minmax(0,1fr) 190px}.controls{gap:5px}.controls button,.controls select{padding:6px;font-size:13px}.editor-head .hint{font-size:12px}.editor-sidebar{padding:8px}}
 </style></head><body>
-<header><h1>Incoming parcel photos — annotation review</h1><p>Blue: barcode · Green: shipping label · Red: parcel · Orange: excluded sticker. Click “Add or edit boxes” on a photo to draw boxes around missing objects or remove existing ones.</p><p class="hint">Use Select / move to correct boxes, or Draw box to add a missing object. Drafts save in this browser. Use Export annotations when you finish, then share the downloaded JSON so the dataset files can be updated.</p><div class="top-actions"><button id="export">Export annotations JSON</button><label>Import an edited JSON <input id="import" type="file" accept=".json,application/json"></label><span id="save-status" class="status">Draft storage is local to this browser.</span></div></header>
+<header><h1>Parcel photos — annotation review</h1><p>Blue: barcode · Green: label (shipping labels and test/dimension/weight stickers) · Red: parcel. Click “Add or edit boxes” to correct the annotations.</p><p class="hint">Use Select / move to correct boxes, or Draw box to add a missing object. Drafts save in this browser. Use Export annotations when you finish, then share the downloaded JSON so the dataset files can be updated.</p><div class="top-actions"><button id="export">Export annotations JSON</button><label>Import an edited JSON <input id="import" type="file" accept=".json,application/json"></label><span id="save-status" class="status">Draft storage is local to this browser.</span></div></header>
 ''' + "\n".join(html_rows) + '''
 <section id="editor" class="editor" hidden>
   <div class="editor-head">
@@ -119,7 +115,7 @@ button[aria-pressed="true"]{background:#23618d;border-color:#8ed1ff}
       <button id="previous">← Previous</button><button id="next">Next →</button>
       <button id="select-mode" aria-pressed="true">Select / move (V)</button>
       <button id="draw-mode" aria-pressed="false">Draw box (B)</button>
-      <label>New box <select id="class"><option value="b">Barcode</option><option value="l">Shipping label</option><option value="p">Parcel</option></select></label>
+      <label>New box <select id="class"><option value="b">Barcode</option><option value="l">Label</option><option value="p">Parcel</option></select></label>
       <button id="undo" disabled>Undo</button><button id="delete-selected" disabled>Delete selected</button>
       <button id="export-editor">Export JSON</button><button id="close">Close</button>
     </div>
