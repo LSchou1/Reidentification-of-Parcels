@@ -10,6 +10,7 @@ mappe, så teamet kan arbejde og tilføje moduler uafhængigt af hinanden.
 Start med [installations- og kørselsvejledningen](model_training/README.md).
 Kør modulets kommandoer fra `model_training/`.
 
-Billeder, annoteringer, modelvægte og træningsresultater er private lokale filer
-og uploades ikke til dette repository. De deles separat efter behov.
+De tre modelvægte (pretrained, batch 16 og batch 24) følger med i
+`model_training/models/`. Billeder, annoteringer og øvrige træningsresultater
+forbliver private og deles separat efter behov.
 Nye teammoduler placeres i hver sin mappe i roden; fælles README opdateres med et link.
