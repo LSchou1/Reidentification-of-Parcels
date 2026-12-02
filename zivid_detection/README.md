@@ -100,6 +100,47 @@ Writes `features.jsonl` and annotated images. Useful options: `--debug` (every Z
 `*_candidates.jpg/.json`), `--workers N`, `--image-every N`, `--no-images`, `--timings FILE.json`,
 `--catalog FILE.json` (match into a catalog as frames are analysed).
 
+### 4.1 YOLO model instead of (or with) the Zivid API and 3D stages
+
+The trained YOLOv8-OBB model from `../model_training/models/batch16-best.pt` finds **barcode, label and parcel**
+boxes in the 2D image. It does not decode barcodes. Install the optional packages once (CUDA 12.8 build of torch;
+Ultralytics without its dependencies so it does not replace `opencv-contrib-python`):
+
+```
+python -m pip install -r requirements-yolo.txt
+python -m pip install --no-deps ultralytics==8.4.115
+```
+
+```
+python parcel_pipeline.py --input ..\data\zivid\raw\Test-Captures-SpeedTest-Standstill --empty-conveyor ..\data\zivid\raw\Test-Captures-EmptyConveyor-RGB --output-dir ..\data\zivid\results\Results-YOLO --parcel-detector yolo --label-detector yolo --barcode-detector yolo-guided
+python parcel_catalog.py --dataset Standstill --barcode-detector yolo-guided
+```
+
+| Option (`parcel_pipeline.py` and `parcel_catalog.py`) | Effect |
+|---|---|
+| `--parcel-detector 3d\|yolo` | `3d` (default): parcels from the height map. `yolo`: one parcel per YOLO parcel box (splits touching parcels), still measured in 3D. |
+| `--label-detector heuristic\|yolo` | `heuristic` (default): label edges / paper growth / text blocks. `yolo`: YOLO label boxes; codes join the box they lie in. |
+| `--barcode-detector api\|yolo\|yolo-guided` | `api` (default): Zivid barcode API. `yolo`: YOLO boxes only (located, not decoded). `yolo-guided`: the API decodes only candidates inside YOLO barcode boxes; every box gets a status `decoded`, `sdk_candidate_not_decoded` or `missed_by_sdk`. |
+| `--yolo-weights FILE` | Other weights (default `../model_training/models/batch16-best.pt`). |
+| `--yolo-confidence X`, `--yolo-guided-confidence X` | Box thresholds (default 0.35; barcode boxes for `yolo-guided` 0.2). |
+| `--yolo-iou X`, `--yolo-imgsz N`, `--yolo-device cpu\|0` | NMS IoU (0.5), inference size (1280), device (CUDA if available). |
+
+The defaults give exactly the previous output. With a YOLO option, each `features.jsonl` record gets a `detectors`
+entry (methods, weights SHA-256, thresholds, inference time, guided counts) and barcodes/labels get
+`yolo_confidence` / `guided_status`. `label_features.py` keeps the Zivid API only.
+
+### 4.2 Report figures of every pipeline step
+
+```
+python parcel_pipeline.py --input ..\data\zivid\raw\Test-Captures-SpeedTest-Standstill --empty-conveyor ..\data\zivid\raw\Test-Captures-EmptyConveyor-RGB --output-dir ..\data\zivid\results\Results-Report --no-images --report-figures ..\data\zivid\results\Report-Figures\Standstill
+python parcel_catalog.py --dataset Overlap --report-figures ..\data\zivid\results\Report-Figures\Overlap --report-every 50
+```
+
+For frame 1 and then every `--report-every N`th frame, `DIR/<frame>/` gets `01_input.png` … `11_final.png`
+(input, belt plane, height map, colour correction when `--speed` is used, parcel segmentation, barcodes, barcode
+outlines, labels, label-to-parcel, 3D top view, result) and a captioned `panel.png` + `panel.pdf`. Works with
+every detector option; needs matplotlib from `requirements-yolo.txt`.
+
 ## 5. Greyscale-triggered continuous capture
 
 ```
@@ -194,10 +235,17 @@ The catalog's non-manifest default output is `../data/zivid/results/Results-Cata
 ```
 python label_features.py ..\data\zivid\raw\Test-Captures-SpeedTest-Standstill --empty-conveyor ..\data\zivid\raw\Test-Captures-EmptyConveyor-RGB --debug-dir ..\data\zivid\results\label-debug
 python highest_point.py ..\data\zivid\raw\Test-Captures-VolumeData --image-dir ..\data\zivid\results\highest-point-images
+python compare_detectors.py --input ..\data\zivid\raw\Test-Captures-SpeedTest-Standstill --empty-conveyor ..\data\zivid\raw\Test-Captures-EmptyConveyor-RGB
 ```
 
 - `label_features.py`: labels and barcodes only, with debug images.
 - `highest_point.py`: the highest point (smallest camera Z) per frame.
+- `compare_detectors.py`: Zivid API vs. YOLO on the same frames (needs section 4.1's packages). Each frame is
+  analysed with the presets `api`, `yolo-guided`, `yolo-barcodes` and `yolo-all` (`--presets` to choose) after one
+  untimed warm-up. Output in `../data/zivid/results/Detector-Comparison/<date_time>/` (or `--output-dir`):
+  `<preset>/features.jsonl`, `compare_<frame>.jpg` (API results and YOLO boxes) and `summary.csv` (counts,
+  expected barcodes found/missed from `../data/zivid/fixtures/expected-barcodes.json`, guided statuses, YOLO and
+  barcode-scan time).
 
 ## 7. Camera settings experiment
 

@@ -1,0 +1,17 @@
+# Optional: YOLO detectors (--parcel-detector/--label-detector/--barcode-detector yolo) and report panels.
+# Install on top of requirements.txt, then Ultralytics WITHOUT its dependencies (it would pull
+# opencv-python, which clashes with opencv-contrib-python):
+#   pip install -r requirements-yolo.txt
+#   pip install --no-deps ultralytics==8.4.115
+# CUDA 12.8 wheels (needed for RTX 50xx/Blackwell); they also run on CPU.
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.11.0+cu128
+torchvision==0.26.0+cu128
+filelock==4.2.4
+matplotlib==3.11.2
+PyYAML==6.0.4
+requests==2.34.2
+psutil==7.2.2
+polars==2.2.0
+nvidia-ml-py==13.615.71
+ultralytics-thop==2.2.5

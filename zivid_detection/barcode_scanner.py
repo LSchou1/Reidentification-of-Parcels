@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 
 # SDK format names -> names used in this project's results (the zxing-cpp spelling used before the migration).
@@ -105,6 +106,13 @@ def _same_occurrence(a, b):
     return overlap_w > 0 and overlap_h > 0 and overlap_w * overlap_h >= 0.5 * min(aw * ah, bw * bh)
 
 
+def _in_regions(box, regions):
+    x, y, width, height = box
+    center = (x + width / 2, y + height / 2)
+    return any(cv2.pointPolygonTest(np.asarray(region, np.float32).reshape(-1, 1, 2), center, False) >= 0
+               for region in regions)
+
+
 def require_frame_2d(frame):
     """The ``zivid.Frame2D`` of a 2D frame or a 2D+3D frame; anything else is rejected."""
     import zivid
@@ -133,6 +141,7 @@ class BarcodeScanner:
         self.linear_formats = None if linear_formats is None else set(linear_formats)
         self.matrix_formats = None if matrix_formats is None else set(matrix_formats)
         self._detector = None
+        self.skipped_outside_regions = 0
 
     def _get_detector(self):
         if self._detector is None:
@@ -145,16 +154,31 @@ class BarcodeScanner:
                     from error
         return self._detector
 
-    def scan(self, frame):
-        """Detect and decode linear and matrix codes; returns a list of ``BarcodeObservation``."""
+    def scan(self, frame, regions=None):
+        """Detect and decode linear and matrix codes; returns a list of ``BarcodeObservation``.
+
+        ``regions`` (list of (4, 2) image-pixel polygons, e.g. padded YOLO barcode boxes) restricts the result:
+        the SDK still searches the whole frame (it cannot scan an image crop), but only linear candidates
+        centred inside a region are decoded and only matrix codes centred inside one are kept. The number
+        of SDK results left out is stored in ``skipped_outside_regions``.
+        """
         frame_2d = require_frame_2d(frame)
         detector = self._get_detector()
+        self.skipped_outside_regions = 0
         try:
             candidates = detector.detect_linear_codes(frame_2d)
+            if regions is not None:
+                kept = [c for c in candidates if _in_regions(_box(c.bounding_box()), regions)]
+                self.skipped_outside_regions += len(candidates) - len(kept)
+                candidates = kept
             decodings = detector.decode_linear_codes(candidates, self.linear_formats) if candidates else []
             matrix_results = detector.read_matrix_codes(frame_2d, self.matrix_formats)
         except RuntimeError as error:
             raise BarcodeScannerError(f"Zivid barcode detection failed: {error}. {LICENSE_HINT}") from error
+        if regions is not None:
+            kept = [r for r in matrix_results if _in_regions(_box(r.bounding_box()), regions)]
+            self.skipped_outside_regions += len(matrix_results) - len(kept)
+            matrix_results = kept
         if len(decodings) != len(candidates):
             raise BarcodeScannerError(f"The Zivid SDK returned {len(decodings)} decoding results for "
                                       f"{len(candidates)} linear candidates.")

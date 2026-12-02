@@ -17,6 +17,7 @@ from label_features import (
     hash_distance,
     label_similarity,
 )
+from yolo_detector import YoloDetection
 
 PIXEL_PITCH_MM = 0.5
 BELT_Z_MM = 1000.0
@@ -267,6 +268,50 @@ class SyntheticLabelTests(unittest.TestCase):
         self.assertEqual((kept["label"], kept["source"], kept["geometry"]), (0, "zivid", "refined"))
         self.assertIn("length_px", kept["metrics"])
         self.assertIn(f"#{kept['id']} zivid 1d", detector.explain_candidates())
+
+
+def yolo_box(cls, x0, y0, x1, y1, confidence=0.9):
+    return YoloDetection(cls, np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float32), confidence)
+
+
+class YoloModeTests(unittest.TestCase):
+    def test_guided_mode_reports_decoded_undecoded_and_missed_yolo_boxes(self):
+        image, xyz = synthetic_scene()
+        undecoded = BarcodeObservation("1d", (400, 300, 80, 30))
+        x, y, width, height = code_observation().box_px
+        boxes = [yolo_box("barcode", x, y, x + width, y + height),
+                 yolo_box("barcode", 395, 295, 485, 335, 0.6), yolo_box("barcode", 850, 650, 920, 690, 0.4)]
+        detector = LabelDetector(barcode_detector="yolo-guided")
+        labels = detector.detect(image, [code_observation(), undecoded], xyz=xyz, plane=BELT_PLANE,
+                                 yolo_barcodes=boxes)
+        codes = [barcode for label in labels for barcode in label.barcodes]
+        self.assertEqual(sorted((b.source, b.guided_status) for b in codes),
+                         [("yolo", "missed_by_sdk"), ("yolo", "sdk_candidate_not_decoded"), ("zivid+yolo", "decoded")])
+        self.assertEqual(next(b for b in codes if b.decoded).to_dict()["yolo_confidence"], 0.9)
+        self.assertEqual({k: detector.summary[k] for k in ("yolo_barcodes", "decoded", "sdk_candidate_not_decoded",
+                                                           "missed_by_sdk")},
+                         {"yolo_barcodes": 3, "decoded": 1, "sdk_candidate_not_decoded": 1, "missed_by_sdk": 1})
+
+    def test_yolo_labels_collect_the_codes_inside_and_codes_outside_get_a_barcode_only_label(self):
+        image, xyz = synthetic_scene()
+        outside = BarcodeObservation("1d", (880, 700, 80, 40), "OUTSIDE", "Code128")
+        detector = LabelDetector(label_detector="yolo")
+        labels = detector.detect(image, [code_observation(), outside], xyz=xyz, plane=BELT_PLANE,
+                                 yolo_labels=[yolo_box("label", 515, 400, 835, 640, 0.95),
+                                              yolo_box("label", 400, 270, 500, 330, 0.5)])
+        self.assertEqual([(label.boundary, label.texts) for label in labels],
+                         [("yolo", ["PKG-12345"]), ("yolo", []), ("barcode_only", ["OUTSIDE"])])
+        self.assertEqual(labels[0].to_dict()["yolo_confidence"], 0.95)
+        self.assertAlmostEqual(labels[0].height_above_conveyor_mm, PARCEL_HEIGHT_MM, delta=2)
+
+    def test_default_mode_records_carry_no_yolo_fields(self):
+        image, xyz = synthetic_scene()
+        labels = LabelDetector().detect(image, [code_observation()], xyz=xyz, plane=BELT_PLANE,
+                                        yolo_barcodes=[yolo_box("barcode", 0, 0, 50, 50)])
+        record = labels[0].to_dict()
+        self.assertNotIn("yolo_confidence", record)
+        self.assertEqual(labels[0].barcodes[0].to_dict()["source"], "zivid")
+        self.assertNotIn("guided_status", labels[0].barcodes[0].to_dict())
 
 
 class SimilarityTests(unittest.TestCase):

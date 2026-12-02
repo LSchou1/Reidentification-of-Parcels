@@ -74,6 +74,20 @@ class BarcodeScannerTests(unittest.TestCase):
         self.assertEqual(observations, [])
         detector.decode_linear_codes.assert_not_called()
 
+    def test_regions_decode_only_candidates_and_keep_only_matrix_codes_centred_inside(self):
+        inside, outside = candidate((10, 20, 200, 80)), candidate((400, 50, 150, 60))
+        region = np.array([[0, 0], [300, 0], [300, 150], [0, 150]], np.float32)
+        with patch(DETECTOR) as detector_class:
+            detector = detector_class.return_value
+            detector.detect_linear_codes.return_value = [inside, outside]
+            detector.decode_linear_codes.return_value = [decoding("IN", "code128", (10, 20, 200, 80))]
+            detector.read_matrix_codes.return_value = [decoding("QR-OUT", "qrcode", (700, 300, 90, 90))]
+            scanner = BarcodeScanner()
+            observations = scanner.scan(frame_2d(), regions=[region])
+        detector.decode_linear_codes.assert_called_once_with([inside], None)
+        self.assertEqual([o.text for o in observations], ["IN"])
+        self.assertEqual(scanner.skipped_outside_regions, 2)
+
     def test_detector_is_created_once_and_released(self):
         with patch(DETECTOR) as detector_class:
             detector = detector_class.return_value

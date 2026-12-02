@@ -192,6 +192,39 @@ def get_parcel_contours(height_map, config: ParcelConfig | None = None, ignore_m
     return result
 
 
+def get_region_contours(height_map, regions, config: ParcelConfig | None = None, ignore_mask=None, partial=None):
+    """Like ``get_parcel_contours``, but one parcel per region (e.g. a YOLO parcel box) instead of per blob.
+
+    ``regions`` are bool masks in point-cloud resolution, most confident first. Each keeps only the cleaned
+    points higher than ``min_height_mm`` inside it that no earlier region claimed, and its largest contour.
+    Touching parcels in separate regions therefore stay separate.
+    """
+    config = config or ParcelConfig()
+    high = np.nan_to_num(height_map, nan=0.0) > config.min_height_mm
+    if ignore_mask is not None:
+        high &= ~ignore_mask
+    taken = np.zeros(high.shape, bool)
+    edge, profiles = _field_of_view(height_map, config) if len(regions) else (None, None)
+    result = []
+    for region in regions:
+        binary = (high & region & ~taken).astype(np.uint8) * 255
+        binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((config.open_px, config.open_px), np.uint8))
+        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((config.close_px, config.close_px), np.uint8))
+        contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        if not contours:
+            continue
+        contour = max(contours, key=cv2.contourArea)
+        filled = np.zeros(high.shape, np.uint8)
+        cv2.drawContours(filled, [contour], -1, 1, -1)
+        taken |= filled.astype(bool)
+        sides = clipped_sides(contour, edge, config.fov_margin_px, profiles) if config.ignore_border_touching else []
+        if not set(sides) & set(config.partial_sides):
+            result.append(contour)
+        elif partial is not None:
+            partial.append((contour, sides))
+    return result
+
+
 def get_parcel_circumference(parcel_contour):
     return cv2.arcLength(parcel_contour, True)
 
@@ -347,11 +380,13 @@ def _visible_area_mm2(contour, xyz, plane):
 
 
 def extract_parcels(xyz, plane, color_img=None, config: ParcelConfig | None = None, ignore_mask=None,
-                    heights=None, color_lab=None, partial=None):
+                    heights=None, color_lab=None, partial=None, regions=None):
     """Find and measure parcels; optional frame-wide ``heights``/``color_lab`` avoid repeated conversions.
 
     ``color_img`` must be BGR aligned with the point cloud; supplied LAB must be its OpenCV 8-bit conversion.
     Pass a list as ``partial`` to receive the parcels cut off by the field-of-view edge (``PartialParcel``).
+    With ``regions`` (point-cloud bool masks, e.g. YOLO parcel boxes) parcels are segmented per region
+    (``get_region_contours``) and then measured in 3D as usual.
     """
     config = config or ParcelConfig()
     if heights is None:
@@ -361,7 +396,9 @@ def extract_parcels(xyz, plane, color_img=None, config: ParcelConfig | None = No
     color_hsv = None if color_img is None else cv2.cvtColor(color_img, cv2.COLOR_BGR2HSV)
     parcels = []
     clipped = [] if partial is not None else None
-    for contour in get_parcel_contours(heights, config, ignore_mask, clipped):
+    contours = (get_parcel_contours(heights, config, ignore_mask, clipped) if regions is None
+                else get_region_contours(heights, regions, config, ignore_mask, clipped))
+    for contour in contours:
         mask = np.zeros(heights.shape, np.uint8)
         cv2.drawContours(mask, [contour], -1, 1, -1)
         parcel = Parcel(contour, mask.astype(bool), get_parcel_area(contour), get_parcel_circumference(contour))
