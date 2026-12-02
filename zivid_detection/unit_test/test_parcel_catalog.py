@@ -1,0 +1,362 @@
+from contextlib import redirect_stderr, redirect_stdout
+import copy
+import csv
+import io
+import json
+import shlex
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+
+from parcel_catalog import (CompareConfig, ParcelCatalog, clean_output_dir, compare_observations, find_dataset,
+                            list_datasets, load_datasets, main, parse_arguments, run_dataset, run_datasets)
+
+
+def label(along, across, angle=0.0, size=(100.0, 70.0), lab=(240.0, 128.0, 128.0), texts=(), dhash="0f0f0f0f0f0f0f0f"):
+    return {"length_mm": size[0], "width_mm": size[1], "paper_lab": list(lab), "dhash": dhash, "dhash_180": dhash,
+            "texts": list(texts), "barcodes": [{"text": t} for t in texts],
+            "on_parcel": {"offset_along_mm": along, "offset_across_mm": across, "angle_deg": angle}}
+
+
+def parcel(labels, length=400.0, width=250.0, height=60.0, lab=(150.0, 128.0, 128.0)):
+    return {"length_mm": length, "width_mm": width, "max_height_mm": height, "volume_cm3": length * width * height / 1000,
+            "area_mm2": length * width, "circumference_mm": 2 * (length + width), "color_lab": list(lab),
+            "labels": labels, "timestamp": None}
+
+
+def turned_180(observation):
+    turned = copy.deepcopy(observation)
+    for item in turned["labels"]:
+        item["on_parcel"]["offset_along_mm"] *= -1
+        item["on_parcel"]["offset_across_mm"] *= -1
+    return turned
+
+
+class CompareTest(unittest.TestCase):
+    def test_turned_parcel_matches_but_label_in_another_corner_does_not(self):
+        a = parcel([label(80, 40), label(-120, -60, 90, (60, 60), (200, 120, 190))])
+        self.assertGreater(compare_observations(a, turned_180(a))[0], 0.95)
+        moved = copy.deepcopy(a)
+        moved["labels"][0]["on_parcel"].update(offset_along_mm=80, offset_across_mm=-40)  # mirrored corner
+        moved["labels"][1]["on_parcel"].update(offset_along_mm=120, offset_across_mm=-60)
+        self.assertLess(compare_observations(a, moved)[1]["features"]["labels"], 0.85)
+
+    def test_tracking_numbers_decide_but_short_sort_codes_do_not(self):
+        a = parcel([label(0, 0, texts=["12345678901234567890"])])
+        other_size = parcel([label(0, 0, texts=["12345678901234567890"])], length=250, width=200)
+        self.assertEqual(compare_observations(a, other_size)[0], 1.0)
+        self.assertEqual(compare_observations(a, other_size)[1]["stage"], "barcode")
+        # different tracking numbers do not decide: the physical features do
+        same_body = parcel([label(0, 0, texts=["12345678901234567891"])])
+        confidence, details = compare_observations(a, same_body)
+        self.assertEqual(details["stage"], "features")
+        self.assertGreaterEqual(confidence, details["physical"])
+        self.assertGreater(confidence, 0.95)
+        self.assertLess(compare_observations(a, parcel([label(0, 0, texts=["12345678901234567891"])],
+                                                       length=250, width=200))[0], 0.7)
+        strict = CompareConfig(conflicting_barcode_factor=0.1)
+        self.assertLess(compare_observations(a, same_body, strict)[0], 0.15)
+        small = parcel([label(0, 0, texts=["BG1"])], length=310, width=220, height=23)
+        big = parcel([label(0, 0, texts=["BG1"])], length=455, width=364, height=78)
+        self.assertLess(compare_observations(small, big)[0], 0.8)
+
+    def test_upright_parcel_matches_it_lying_down_and_hidden_labels_do_not_count(self):
+        lying = parcel([label(80, 40), label(-100, 0)], length=400, width=250, height=60)
+        upright = parcel([], length=250, width=60, height=400)  # stood on its end, labels out of sight
+        confidence, details = compare_observations(lying, upright)
+        self.assertGreater(confidence, 0.95)
+        self.assertEqual((details["stage"], details["same_face_up"]), ("features", False))
+        self.assertNotIn("labels", details["features"])
+        self.assertLess(compare_observations(lying, parcel([], length=400, width=250, height=150))[0], 0.5)
+
+    def test_labels_raise_but_never_lower_the_physical_score(self):
+        a = parcel([label(80, 40)], length=400, width=250, height=60)
+        same_label = parcel([label(80, 40)], length=420, width=240, height=70)
+        other_label = parcel([label(-60, 90, 45, (40, 30), (200, 120, 190), dhash="f0f0f0f0f0f0f0f0")],
+                             length=420, width=240, height=70)
+        boosted, details = compare_observations(a, same_label)
+        unboosted, other = compare_observations(a, other_label)
+        self.assertGreater(boosted, details["physical"])
+        self.assertAlmostEqual(unboosted, other["physical"], places=2)
+
+    def test_black_and_dark_grey_bags_with_the_same_label_do_not_match(self):
+        black = parcel([label(0, 0)], lab=(35, 128, 128))  # L* 14
+        dark_grey = parcel([label(0, 0)], lab=(69, 127, 125))  # L* 27, delta-E 13.7
+        confidence, details = compare_observations(black, dark_grey)
+        self.assertLess(confidence, 0.5)
+        self.assertIn("different colour", details["rule"])
+        self.assertGreater(compare_observations(black, parcel([label(0, 0)], lab=(30, 128, 128)))[0], 0.95)
+
+    def test_breakdown_steps_add_up_to_the_confidence(self):
+        a = parcel([label(80, 40)])
+        cases = [parcel([label(-80, -40)], length=420, height=70),  # physical losses + label boost
+                 parcel([label(0, 0)], lab=(60, 128, 128)),  # colour veto
+                 parcel([], length=300, width=200, height=30)]  # no labels on one side
+        for b in cases:
+            confidence, details = compare_observations(a, b)
+            steps = details["breakdown"]["steps"]
+            self.assertAlmostEqual(sum(step["change"] for step in steps), confidence, delta=0.01)
+            self.assertAlmostEqual(details["breakdown"]["confidence"], confidence, delta=0.001)
+
+
+class CommandHelpTest(unittest.TestCase):
+    def test_help_examples_parse_and_explain_dataset_cleanup(self):
+            output = io.StringIO()
+            with redirect_stdout(output), self.assertRaises(SystemExit) as exit_code:
+                parse_arguments(["--help"])
+            self.assertEqual(exit_code.exception.code, 0)
+            help_text = output.getvalue()
+            self.assertIn("Dataset runs delete and rebuild", help_text)
+            self.assertIn("--features reuses existing analysis and does not require an empty-belt capture", help_text)
+            commands = [line.strip() for line in help_text.splitlines() if line.strip().startswith("python parcel_catalog.py ")]
+            self.assertGreaterEqual(len(commands), 2)
+            for command in commands:
+                with self.subTest(command=command):
+                    parse_arguments(shlex.split(command, posix=False)[2:])
+
+
+class CatalogTest(unittest.TestCase):
+    def test_streamed_comparisons_keep_every_row_in_order(self):
+        catalog = ParcelCatalog()
+        catalog.add_frame("a.zdf", [parcel([]), parcel([], length=200)])
+        catalog.add_frame("b.zdf", [parcel([])])
+        rows = catalog.comparison_rows()
+        self.assertEqual(len(rows), 3)
+        expected = io.StringIO(newline="")
+        writer = csv.DictWriter(expected, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(catalog, "comparison_rows", side_effect=AssertionError("Must stream")):
+            path = Path(folder) / "comparisons.csv"
+            catalog.write_comparisons(path)
+            self.assertEqual(path.read_bytes(), expected.getvalue().encode("utf-8"))
+
+    def test_overview_reuses_source_image_and_preserves_crops(self):
+        image = np.random.default_rng(2).integers(0, 256, (50, 80, 3), dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as folder:
+            frame = Path(folder) / "frame.zdf"
+            cv2.imwrite(str(frame.with_suffix(".png")), image)
+            observations = [parcel([]), parcel([], length=200)]
+            observations[0]["image_bbox_px"] = [-2, 4, 20, 18]
+            observations[1]["image_bbox_px"] = [30, 8, 24, 20]
+            catalog = ParcelCatalog()
+            catalog.add_frame(frame, observations)
+            with patch("cv2.imread", wraps=cv2.imread) as read:
+                overview = next(catalog.draw_overview(tile=16))
+            self.assertEqual(read.call_count, 1)
+            for index, obs in enumerate(observations):
+                x, y, w, h = obs["image_bbox_px"]
+                crop = image[max(y, 0):y + h, max(x, 0):x + w]
+                scale = 16 / max(crop.shape[:2])
+                expected = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                top = index * 46 + 5
+                np.testing.assert_array_equal(overview[top:top + expected.shape[0], 230:230 + expected.shape[1]],
+                                              expected)
+
+    def test_long_runs_get_overview_pages_with_capped_crops(self):
+        catalog = ParcelCatalog()
+        for k in range(15):
+            catalog.add_frame(f"f{k:02d}.zdf", [parcel([])] + ([parcel([], length=100 + 60 * k)] if k < 4 else []))
+        self.assertEqual([len(p.sightings) for p in catalog.parcels], [15, 1, 1, 1, 1])
+        pages = list(catalog.draw_overview(tile=16, rows_per_page=2, max_crops=4))
+        self.assertEqual([page.shape[0] for page in pages], [92, 92, 46])
+        self.assertEqual(pages[0].shape[1], 230 + 4 * 26)
+        with tempfile.TemporaryDirectory() as folder, patch("parcel_catalog.OVERVIEW_ROWS_PER_PAGE", 2):
+            out = Path(folder)
+            (out / "catalog_overview.jpg").touch()  # stale single page of an earlier run
+            written = catalog.write_outputs(out, comparisons=False)
+            self.assertEqual([p.name for p in written], [f"catalog_overview_0{n}.jpg" for n in (1, 2, 3)])
+            self.assertEqual(sorted(p.name for p in out.iterdir()), [p.name for p in written])
+            with patch("cv2.imwrite", return_value=False), self.assertRaisesRegex(RuntimeError, "Could not write"):
+                catalog.write_outputs(out, comparisons=False)
+
+    def test_repeated_package_is_stored_once_with_every_sighting(self):
+        box = parcel([label(80, 40)])
+        bag = parcel([label(0, 0, size=(60, 60), lab=(200, 120, 190))], length=300, width=200, height=30, lab=(60, 128, 128))
+        catalog = ParcelCatalog()
+        catalog.add_frame("a.zdf", [box, bag])
+        result = catalog.add_frame("b.zdf", [turned_180(bag), turned_180(box)])
+        self.assertEqual([r[0] for r in result], ["PKG-002", "PKG-001"])
+        self.assertEqual(catalog.add_frame("b.zdf", [box])[0][2], "already in catalog")
+        self.assertEqual([[(s.file, s.parcel_index) for s in p.sightings] for p in catalog.parcels],
+                         [[("a.zdf", 0), ("b.zdf", 1)], [("a.zdf", 1), ("b.zdf", 0)]])
+        with tempfile.TemporaryDirectory() as folder:
+            catalog.save(Path(folder) / "catalog.json")
+            loaded = ParcelCatalog.load(Path(folder) / "catalog.json")
+            self.assertEqual(loaded.add_frame("c.zdf", [box])[0][0], "PKG-001")
+            self.assertEqual(loaded.add_frame("d.zdf", [parcel([], length=600, width=500, height=300)])[0][0], "PKG-003")
+
+    def test_identical_parcels_in_one_frame_are_two_packages(self):
+        box = parcel([label(80, 40)])
+        catalog = ParcelCatalog()
+        self.assertEqual([r[0] for r in catalog.add_frame("a.zdf", [box, copy.deepcopy(box)])], ["PKG-001", "PKG-002"])
+
+
+class DatasetTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.root = Path(self.folder.name)
+        for name in ("Captures-A", "Captures-B", "Captures-C"):
+            (self.root / name).mkdir()
+            (self.root / name / "frame1.zdf").touch()
+        (self.root / "Empty").mkdir()
+        (self.root / "Empty-B").mkdir()
+        (self.root / "V2.yml").touch()
+        (self.root / "Old.yml").touch()
+        self.manifest = self.root / "datasets.json"
+        self.manifest.write_text(json.dumps({
+            "defaults": {"empty_conveyor": "Empty", "conveyor_transform": "V2.yml", "results_root": "Results"},
+            "datasets": {"A": {"input": "Captures-A", "speed_mm_s": 0},
+                         "B": {"input": "Captures-B", "speed_mm_s": 200, "conveyor_transform": "Old.yml",
+                               "empty_conveyor": "Empty-B"},
+                         "C": {"input": "Captures-C", "speed_mm_s": 0, "empty_conveyor": None}}}))
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def test_manifest_lookup_defaults_and_overrides(self):
+        datasets = load_datasets(self.manifest)
+        a, b = find_dataset(datasets, "a"), find_dataset(datasets, "Captures-B")
+        self.assertEqual((a.empty_conveyor, a.conveyor_transform), (self.root / "Empty", self.root / "V2.yml"))
+        self.assertEqual((b.empty_conveyor, b.conveyor_transform, b.speed_mm_s),
+                         (self.root / "Empty-B", self.root / "Old.yml", 200))
+        self.assertEqual(b.output_dir, self.root / "Results" / "B")
+        with self.assertRaisesRegex(ValueError, "Valid names: A, B, C"):
+            find_dataset(datasets, "D")
+
+    def test_repository_manifest_keeps_assets_local_and_transforms_loadable(self):
+        import zivid
+
+        root = Path(__file__).resolve().parents[2]
+        datasets = load_datasets()
+        with zivid.Application():
+            for dataset in datasets.values():
+                with self.subTest(dataset=dataset.name):
+                    self.assertTrue(dataset.input.resolve().is_relative_to(root / "data" / "zivid" / "raw"))
+                    self.assertTrue(dataset.results_root.resolve().is_relative_to(root / "data" / "zivid" / "results"))
+                    self.assertTrue(dataset.empty_conveyor.resolve().is_relative_to(root / "data" / "zivid" / "raw"))
+                    zivid.Matrix4x4(dataset.conveyor_transform)
+
+    def test_clean_guard_protects_root_outside_folders_and_recordings(self):
+        results = self.root / "Results"
+        for folder in (results, self.root / "Captures-A"):
+            with self.assertRaisesRegex(ValueError, "not inside"):
+                clean_output_dir(folder, results)
+        (results / "X").mkdir(parents=True)
+        (results / "X" / "keep.zdf").touch()
+        with self.assertRaisesRegex(ValueError, "contains .zdf"):
+            clean_output_dir(results / "X", results)
+        self.assertTrue((results / "X" / "keep.zdf").exists())
+
+    def test_rerun_is_clean_fresh_and_isolated(self):
+        calls = []
+
+        def fake_pipeline(args):
+            calls.append(args)
+            results = Path(args[args.index("--results") + 1])
+            frame = Path(args[args.index("--input") + 1]) / f"frame{len(calls)}.zdf"
+            results.write_text(json.dumps({"file": str(frame), "parcels": [parcel([])]}) + "\n")
+            return 0
+
+        datasets = load_datasets(self.manifest)
+        with patch("parcel_pipeline.main", side_effect=fake_pipeline), redirect_stdout(io.StringIO()):
+            run_dataset(datasets["A"])
+            stale = datasets["A"].output_dir / "old_features.jpg"
+            stale.touch()
+            info = run_dataset(datasets["A"])
+            self.assertEqual(run_datasets([datasets["B"]], image_every=4, comparisons=False), 0)
+        self.assertFalse(stale.exists())
+        stored = json.loads((datasets["A"].output_dir / "parcel_catalog.json").read_text())
+        files = [s["file"] for p in stored["parcels"] for s in p["sightings"]]
+        self.assertEqual([Path(f).name for f in files], ["frame2.zdf"])  # not extended from the first run
+        self.assertEqual(info["packages"], 1)
+        self.assertEqual(json.loads((datasets["A"].output_dir / "run_info.json").read_text())["frames"], 1)
+        self.assertIn("--empty-conveyor", calls[0])
+        self.assertNotIn("--speed", calls[0])
+        self.assertNotIn("--image-every", calls[0])
+        self.assertEqual(calls[2][calls[2].index("--image-every") + 1], "4")
+        self.assertEqual(json.loads((datasets["B"].output_dir / "run_info.json").read_text())["image_every"], 4)
+        self.assertTrue((datasets["A"].output_dir / "catalog_overview.jpg").exists())
+        self.assertFalse((datasets["B"].output_dir / "comparisons.csv").exists())
+        self.assertEqual(calls[2][calls[2].index("--empty-conveyor") + 1], str(self.root / "Empty-B"))
+        self.assertEqual(calls[2][calls[2].index("--conveyor-transform") + 1], str(self.root / "Old.yml"))
+
+    def test_failed_dataset_does_not_stop_the_next_one(self):
+        datasets = load_datasets(self.manifest)
+        with patch("parcel_pipeline.main", return_value=1) as pipeline, redirect_stdout(io.StringIO()), \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(run_datasets([datasets["A"], datasets["B"]]), 1)
+        self.assertEqual(pipeline.call_count, 2)
+
+    def test_missing_empty_belt_fails_before_cleaning(self):
+        datasets = load_datasets(self.manifest)
+        kept = datasets["C"].output_dir / "previous.jpg"
+        kept.parent.mkdir(parents=True)
+        kept.touch()
+        with patch("parcel_pipeline.main", return_value=0) as pipeline, redirect_stdout(io.StringIO()) as out, \
+                redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(run_datasets([datasets["C"]]), 1)
+            list_datasets(datasets)
+        pipeline.assert_not_called()
+        self.assertTrue(kept.exists())
+        self.assertIn("has no empty_conveyor", err.getvalue())
+        listed = {line.split()[0]: line for line in out.getvalue().splitlines() if line[:1] in "ABC" and line.strip()}
+        self.assertIn("EMPTY BELT MISSING", listed["C"])
+        self.assertNotIn("EMPTY BELT MISSING", listed["A"])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse_arguments(["--input", str(self.root / "Captures-A")])
+
+    def test_dataset_forwards_analysis_options(self):
+        dataset = load_datasets(self.manifest)["B"]
+        calls = []
+
+        def fake_pipeline(args):
+            calls.append(args)
+            (dataset.output_dir / "features.jsonl").write_text("")
+            (dataset.output_dir / "pipeline_timings.json").write_text("{}")
+            return 0
+
+        with patch("parcel_pipeline.main", side_effect=fake_pipeline), redirect_stdout(io.StringIO()):
+            run_dataset(dataset, timings=True, workers=2, image_every=3, comparisons=False)
+        self.assertEqual(calls, [[
+            "--input", str(dataset.input), "--output-dir", str(dataset.output_dir),
+            "--results", str(dataset.output_dir / "features.jsonl"),
+            "--timings", str(dataset.output_dir / "pipeline_timings.json"),
+            "--workers", "2", "--image-every", "3", "--empty-conveyor", str(dataset.empty_conveyor),
+            "--speed", "200.0", "--conveyor-transform", str(dataset.conveyor_transform),
+        ]])
+
+    def test_input_forwards_analysis_options_and_replaces_old_features(self):
+        output = self.root / "Output"
+        output.mkdir()
+        results = output / "features.jsonl"
+        results.write_text("stale")
+        inputs = [self.root / "Captures-A", self.root / "Captures-B"]
+        empty = self.root / "Empty"
+        calls = []
+
+        def fake_pipeline(args):
+            self.assertFalse(results.exists())
+            calls.append(args)
+            results.write_text("")
+            (output / "pipeline_timings.json").write_text("{}")
+            return 0
+
+        with patch("parcel_pipeline.main", side_effect=fake_pipeline), redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--input", *map(str, inputs), "--empty-conveyor", str(empty),
+                                   "--output-dir", str(output), "--timings", "--workers", "2",
+                                   "--image-every", "3", "--no-comparisons"]), 0)
+        self.assertEqual(calls, [[
+            "--input", *map(str, inputs), "--output-dir", str(output), "--results", str(results),
+            "--timings", str(output / "pipeline_timings.json"), "--workers", "2", "--image-every", "3",
+            "--empty-conveyor", str(empty),
+        ]])
+
+
+if __name__ == "__main__":
+    unittest.main()

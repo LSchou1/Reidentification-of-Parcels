@@ -23,6 +23,11 @@ venv/
 
 models/*
 !models/.gitkeep
+!models/*.pt
+!models/*.pth
+!models/*.onnx
+!models/*.safetensors
+!models/*.ckpt
 
 # Local alias for the existing text-encoder cache.
 /weights/
@@ -34,8 +39,6 @@ models/*
 /exports/
 /outputs/
 /analysis/output/
-*.pt
-*.onnx
 *.zip
 .env
 .env.*

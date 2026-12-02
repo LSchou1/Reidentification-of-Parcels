@@ -1,0 +1,63 @@
+def getVolume(parcelContour, depthMap, frameForIntrinsics, distanceToConveyorInmm):
+    # Get camera intrinsics
+    intrinsics = estimate_intrinsics(frameForIntrinsics)
+    matrix = intrinsics.camera_matrix
+    focalX = matrix.fx
+    focalY = matrix.fy
+
+    # Create mask for pixels inside contour
+    mask = np.zeros(depthMap.shape, dtype=np.uint8)
+    cv2.drawContours(mask, [parcelContour], -1, 1, thickness=cv2.FILLED)
+
+    # Get valid heights
+    heights = depthMap[(mask == 1) & np.isfinite(depthMap)]
+
+    # Calculate mean height
+    meanHeight = np.mean(heights)
+
+    # Calculate pixel area at mean height
+    pixelDistance = distanceToConveyorInmm - meanHeight
+    pixelArea = pixelDistance**2 / (focalX * focalY)
+
+    # Calculate parcel area
+    areaInmm2 = cv2.contourArea(parcelContour) * pixelArea
+
+    # Calculate volume
+    volumeInmm3 = areaInmm2 * meanHeight
+    volumeIncm3 = volumeInmm3 / 1000.0
+
+    return volumeIncm3
+
+
+def getBoundingCube(parcelContour, depthMap, frameForIntrinsics, distanceToConveyorInmm):
+    boundingBox = cv2.minAreaRect(parcelContour)
+    dimension1, dimension2 = boundingBox[1]
+
+    intrinsics = estimate_intrinsics(frameForIntrinsics)
+    matrix = intrinsics.camera_matrix
+
+    # Calculate maximum height
+    mask = np.zeros(depthMap.shape, dtype=np.uint8)
+    cv2.drawContours(mask, [parcelContour], -1, 1, thickness=cv2.FILLED)
+
+    heights = depthMap[(mask == 1) & np.isfinite(depthMap)]
+    dimension3 = float(np.max(heights))
+    meanHeight = float(np.mean(heights))
+
+    # Convert pixel dimensions to mm
+    dimension1 *= (distanceToConveyorInmm-meanHeight) / matrix.fx
+    dimension2 *= (distanceToConveyorInmm-meanHeight) / matrix.fy
+
+    dimensions = sorted([dimension1, dimension2, dimension3], reverse=True)
+
+    return dimensions
+
+
+def getSquareness(parcelContour, depthMap, frameForIntrinsics, distanceToConveyorInmm):
+    parcelVolume = getVolume(parcelContour, depthMap, frameForIntrinsics, distanceToConveyorInmm)
+    d1, d2, d3 = getBoundingCube(parcelContour, depthMap, frameForIntrinsics, distanceToConveyorInmm)
+
+    boundingBoxVolume = (d1*d2*d3) / 1000
+    squareness = parcelVolume/boundingBoxVolume
+
+    return squareness

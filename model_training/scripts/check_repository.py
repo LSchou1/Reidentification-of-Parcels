@@ -1,30 +1,53 @@
-"""Fail if Git tracks private assets or generated bundles; reads the Git index."""
+"""Reject private assets and saved notebook output in the repository Git index."""
+import json
 from pathlib import PurePosixPath
 import subprocess
 
 
-def main():
-    paths = subprocess.check_output(['git', 'ls-files', '--full-name', '-z']).decode().split('\0')
+def forbidden_paths(paths, read_blob):
     forbidden = []
-    published = {'models/yolov8s-obb.pt', 'models/batch16-best.pt', 'models/batch24-best.pt',
-                 'models/checksums.json', 'models/README.md'}
+    placeholders = {
+        'model_training/data/README.md', 'model_training/data/raw/.gitkeep',
+        'model_training/data/annotated/.gitkeep', 'model_training/data/output/.gitkeep',
+        'model_training/models/.gitkeep', 'model_training/models/checksums.json',
+        'model_training/models/README.md',
+        'zivid_detection/experiments/camera_settings/results-template.csv',
+    }
+    private_dirs = {'data', 'raw', 'annotated', 'captures', 'outputs', 'exports', 'tmp',
+                    'private', 'licenses', 'secrets', '.venv', 'venv', '__pycache__',
+                    '.pytest_cache', '.ipynb_checkpoints'}
+    asset_suffixes = {'.zdf', '.ply', '.pcd', '.zip', '.7z', '.jpg', '.jpeg', '.png',
+                      '.tif', '.tiff', '.npy', '.npz', '.jsonl', '.csv', '.pem', '.key'}
+    weight_suffixes = {'.pt', '.pth', '.onnx', '.safetensors', '.ckpt'}
     for name in filter(None, paths):
         path = PurePosixPath(name)
-        if path.parts[0] != 'model_training':
-            if path.parts[0] in {'data', 'models', 'weights', 'exports', 'outputs', 'tmp', '.venv'}:
-                forbidden.append(name)
+        if name in placeholders:
             continue
-        name = path.relative_to('model_training').as_posix()
-        path = PurePosixPath(name)
-        private = path.parts[0] in {'data', 'models', 'weights', 'exports', 'outputs', 'tmp', '.venv'}
-        placeholder = name in {'data/README.md', 'data/raw/.gitkeep', 'data/annotated/.gitkeep',
-                               'data/output/.gitkeep', 'models/.gitkeep'}
-        binary_asset = path.suffix.lower() in {'.pt', '.onnx', '.zip', '.jpg', '.jpeg', '.png', '.tif', '.tiff'}
-        if name not in published and ((private and not placeholder) or binary_asset):
+        parts = tuple(part.lower() for part in path.parts)
+        secret = path.name.lower() in {'license.yml', 'license.yaml', '.env'} or path.name.lower().startswith('.env.')
+        private = any(part in private_dirs or part.startswith(('results-', 'test-captures')) for part in parts)
+        synthetic = '/fixtures/synthetic/' in '/' + name and path.suffix.lower() in {
+            '.jpg', '.jpeg', '.png', '.tif', '.tiff', '.npy', '.npz', '.jsonl', '.csv'}
+        asset = path.suffix.lower() in asset_suffixes and not synthetic
+        weight = path.suffix.lower() in weight_suffixes
+        approved_weight = len(parts) >= 3 and parts[0] in {'model_training', 'zivid_detection'} and parts[1] == 'models'
+        if secret or private or asset or (weight and not approved_weight):
             forbidden.append(name)
+            continue
+        if path.suffix.lower() == '.ipynb':
+            notebook = json.loads(read_blob(name))
+            if any(cell.get('outputs') or cell.get('attachments') for cell in notebook.get('cells', [])):
+                forbidden.append(name)
+    return forbidden
+
+
+def main():
+    root = subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], text=True).strip()
+    paths = subprocess.check_output(['git', '-C', root, 'ls-files', '-z']).decode().split('\0')
+    forbidden = forbidden_paths(paths, lambda name: subprocess.check_output(['git', '-C', root, 'show', ':' + name]))
     if forbidden:
         raise SystemExit('Private/generated files in Git index:\n' + '\n'.join(forbidden))
-    print('Git index contains source, documentation and explicitly published models; no private datasets or bundles.')
+    print('Git index contains source, documentation and published models; no private assets or notebook outputs.')
 
 
 if __name__ == '__main__':

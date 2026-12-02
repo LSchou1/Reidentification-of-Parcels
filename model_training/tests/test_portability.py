@@ -14,6 +14,27 @@ import obb
 from src.obb_analysis import analyze_runs
 from src.obb_workflow import dataset_hashes, source_identity, split_dataset, training_yaml, verify_dataset
 from scripts.import_assets import import_assets
+from scripts.check_repository import forbidden_paths
+
+
+def test_repository_check_covers_both_modules_and_private_license_paths():
+    paths = ['data/private/licenses/License.yml', 'zivid_detection/configs/License.yaml',
+             'zivid_detection/Results-Debug/frame.json', 'examples/recording.zdf',
+             'zivid_detection/unit_test/fixture.png', 'model_training/data/raw/photo.png',
+             'zivid_detection/.env', 'zivid_detection/parcel_catalog.py',
+             'model_training/models/batch16-best.pt', 'zivid_detection/models/detector.onnx',
+             'model_training/data/README.md', 'zivid_detection/configs/camera.yml']
+    assert forbidden_paths(paths, lambda _: b'') == paths[:7]
+
+
+def test_repository_check_reads_notebook_outputs_and_attachments():
+    notebooks = {
+        'examples/clean.ipynb': {'cells': [{'cell_type': 'code', 'outputs': []}]},
+        'examples/output.ipynb': {'cells': [{'outputs': [{'text': 'private'}]}]},
+        'examples/attachment.ipynb': {'cells': [{'attachments': {'photo.png': {}}}]},
+    }
+    assert forbidden_paths(notebooks, lambda name: json.dumps(notebooks[name])) == [
+        'examples/output.ipynb', 'examples/attachment.ipynb']
 
 
 def test_frozen_dataset_can_move_without_changing_provenance(tmp_path):
