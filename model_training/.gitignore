@@ -1,0 +1,41 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ipynb_checkpoints/
+.coverage
+htmlcov/
+
+.venv/
+venv/
+
+.idea/
+.vscode/
+.DS_Store
+
+# Private photos, annotations, model outputs and local recovery archives.
+/data/raw/*
+!/data/raw/.gitkeep
+/data/annotated/*
+!/data/annotated/.gitkeep
+/data/output/*
+!/data/output/.gitkeep
+
+models/*
+!models/.gitkeep
+
+# Local alias for the existing text-encoder cache.
+/weights/
+
+# Retired projects and original annotation history stay local.
+/tmp/
+
+# Distribution bundles and generated analysis stay local.
+/exports/
+/outputs/
+/analysis/output/
+*.pt
+*.onnx
+*.zip
+.env
+.env.*

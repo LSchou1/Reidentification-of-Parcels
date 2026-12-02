@@ -1,0 +1,9 @@
+# Python 3.12. Install the appropriate PyTorch build before this file for CUDA.
+numpy==2.2.6
+torch==2.8.0
+torchvision==0.23.0
+opencv-python==4.11.0.86
+matplotlib==3.10.3
+PyYAML==6.0.3
+ultralytics==8.4.115
+Pillow==12.3.0
