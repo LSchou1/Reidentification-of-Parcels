@@ -1,4 +1,9 @@
-"""Start the rotated-box workflow: edit obb.yaml, then run python obb.py --help."""
+"""User-facing commands for the oriented bounding box (OBB) project.
+
+Start here when reading the code: main() loads obb.yaml, checks the inputs,
+and chooses a command. Training and inference run in src/obb_workflow.py.
+See docs/code_guide.md for a walkthrough.
+"""
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -96,14 +101,26 @@ def main():
     dataset_name = config["dataset_name"]
     if not simple_folder_name(dataset_name):
         parser.error("dataset_name must be a simple folder name.")
-    data = args.dataset.resolve() if args.dataset else asset_root / "data/output/obb/datasets" / dataset_name
+    # A frozen dataset contains the same train/validation/test images for every run.
+    if args.dataset:
+        data = args.dataset.resolve()
+    else:
+        data = asset_root / "data/output/obb/datasets" / dataset_name
     output = asset_root / "data/output/obb" / run
     initialization = resolve_weights(config, output, initialization=True,
                                      explicit=args.weights if args.command == "train" else None)
-    model = (output / "training/weights/best.pt" if args.command == "train"
-             else resolve_weights(config, output, explicit=args.weights))
-    source = lambda batch: asset_root / "data/raw" / batch
-    annotations = lambda batch: asset_root / "data/annotated" / batch / "obb/annotations.json"
+    if args.command == "train":
+        # After training, evaluate the newly trained checkpoint, not its starting weights.
+        model = output / "training/weights/best.pt"
+    else:
+        model = resolve_weights(config, output, explicit=args.weights)
+    def source(batch):
+        """Original images for one named batch."""
+        return asset_root / "data/raw" / batch
+
+    def annotations(batch):
+        """Manually reviewed boxes belonging to that batch."""
+        return asset_root / "data/annotated" / batch / "obb/annotations.json"
 
     if args.command == "analyze":
         from src.obb_analysis import analyze_runs
@@ -189,6 +206,7 @@ def main():
                 raise ValueError("Annotations changed after splitting. Choose a new dataset_name and split again.")
 
     def run_stage(stage, arguments):
+        """Run one workflow step using the same Python environment as this script."""
         command = [sys.executable, "-m", "src.obb_workflow", stage, *arguments]
         if stage != "split":
             command += ["--device", str(config["device"]), "--imgsz", str(config["imgsz"])]
@@ -197,6 +215,7 @@ def main():
             raise SystemExit(result.returncode)
 
     def evaluate(stage, select_confidence=False):
+        """Validation chooses a threshold; test reuses it without tuning on test images."""
         destination = args.output.resolve() if args.output else output / stage
         arguments = ["--weights", str(model), "--dataset", str(data), "--output", str(destination)]
         if stage == "val":
@@ -206,7 +225,11 @@ def main():
                 arguments.append("--select-confidence")
         else:
             # The test stage checks the weights and split before reading the saved thresholds.
-            arguments += ["--threshold-from", str(args.threshold_from.resolve() if args.threshold_from else output / "val/analysis.json")]
+            if args.threshold_from:
+                validation_report = args.threshold_from.resolve()
+            else:
+                validation_report = output / "val/analysis.json"
+            arguments += ["--threshold-from", str(validation_report)]
         run_stage(stage, arguments)
 
     if args.command == "split":

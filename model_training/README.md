@@ -1,5 +1,7 @@
 # Parcel, label and barcode detection with YOLO OBB
 
+Ny i koden? Se [den danske læseguide](docs/code_guide.md) for filernes ansvar, træningsforløbet og centrale begreber.
+
 This project trains and evaluates **YOLOv8s-OBB** oriented bounding boxes for
 `barcode`, `label` and `parcel`. One command-line workflow covers annotation
 review, a frozen train/validation/test split, training, confidence selection,
