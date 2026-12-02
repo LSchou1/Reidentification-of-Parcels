@@ -87,6 +87,13 @@ def _box_quad(box):
     return np.array([[x, y], [x + width, y], [x + width, y + height], [x, y + height]], np.float32)
 
 
+def _pad_quad(quad, fraction):
+    """``quad`` enlarged about its centre by ``fraction`` of its size."""
+    quad = np.asarray(quad, np.float32)
+    center = quad.mean(axis=0)
+    return center + (quad - center) * (1.0 + fraction)
+
+
 def _line_in_box(direction, offset, box):
     """Parameter range ``[t0, t1]`` of the line ``offset + t * direction`` inside the axis-aligned ``box``."""
     x, y, width, height = box
@@ -340,11 +347,16 @@ class Barcode:
     height_mm: float | None = None
     center_xyz_mm: list | None = None
     candidate_id: int | None = field(default=None, repr=False)  # index into LabelDetector.candidates
-    # "refined": rotated outline measured inside the SDK box; "sdk_box": only the SDK's axis-aligned box is known.
+    # "refined": rotated outline measured inside the SDK box; "sdk_box": only the SDK's axis-aligned box is known;
+    # "yolo": the rotated box of the YOLO model.
     geometry: str = "refined"
     sdk_box_px: tuple | None = None  # (x, y, width, height) reported by the Zivid barcode API
     # SDK read direction in image pixels, [0, 360) clockwise as displayed (0 = upright, 180 = upside down).
     read_angle_deg: float | None = None
+    source: str = "zivid"  # "zivid", "yolo" (YOLO box, not decoded) or "zivid+yolo" (SDK code inside a YOLO box)
+    yolo_confidence: float | None = None
+    # --barcode-detector yolo-guided only: "decoded", "sdk_candidate_not_decoded" or "missed_by_sdk".
+    guided_status: str | None = None
 
     @property
     def decoded(self):
@@ -355,13 +367,13 @@ class Barcode:
         return self.corners_px.mean(axis=0)
 
     def to_dict(self):
-        refined = self.geometry == "refined"
-        return {
+        refined = self.geometry in ("refined", "yolo")
+        record = {
             "text": self.text,
             "format": self.format,
             "kind": self.kind,
             "decoded": self.decoded,
-            "source": "zivid",
+            "source": self.source,
             "geometry": self.geometry,
             "sdk_box_px": None if self.sdk_box_px is None else [int(v) for v in self.sdk_box_px],
             "corners_px": np.round(self.corners_px, 1).tolist(),
@@ -372,12 +384,18 @@ class Barcode:
             "height_mm": _round(self.height_mm),
             "center_xyz_mm": None if self.center_xyz_mm is None else [round(v, 1) for v in self.center_xyz_mm],
         }
+        if self.yolo_confidence is not None:
+            record["yolo_confidence"] = round(self.yolo_confidence, 3)
+        if self.guided_status is not None:
+            record["guided_status"] = self.guided_status
+        return record
 
 
 @dataclass
 class Label:
     corners_px: np.ndarray  # (4, 2) in 2D image pixels, long side first
-    boundary: str  # "paper_region" (label edge found) or "barcode_only" (code + quiet zone)
+    # "paper_region" (label edge found), "barcode_only" (code + quiet zone) or "yolo" (YOLO label box)
+    boundary: str
     mask: np.ndarray = field(repr=False)  # bool mask in 2D image resolution
     barcodes: list = field(default_factory=list)
     paper_lab: list | None = None  # median CIE-LAB colour of the label paper (OpenCV 8-bit scale)
@@ -392,6 +410,7 @@ class Label:
     height_above_conveyor_mm: float | None = None
     tilt_deg: float | None = None  # label normal vs. conveyor normal
     orientation_deg: float | None = None  # long axis in conveyor XY (or image if no plane)
+    yolo_confidence: float | None = None
 
     @property
     def center_px(self):
@@ -406,7 +425,7 @@ class Label:
         return sorted({barcode.text for barcode in self.barcodes if barcode.decoded})
 
     def to_dict(self):
-        return {
+        record = {
             "boundary": self.boundary,
             "texts": self.texts,
             "barcodes": [barcode.to_dict() for barcode in self.barcodes],
@@ -427,6 +446,9 @@ class Label:
             "dhash": None if self.dhash is None else f"{self.dhash:016x}",
             "dhash_180": None if self.dhash_180 is None else f"{self.dhash_180:016x}",
         }
+        if self.yolo_confidence is not None:
+            record["yolo_confidence"] = round(self.yolo_confidence, 3)
+        return record
 
 
 def _round(value, digits=1):
@@ -471,17 +493,35 @@ class DetectorConfig:
     min_surface_around: float = 0.6  # Minimum fraction of the ring around a text-only label that must be parcel surface (0..1).
 
 
+BARCODE_DETECTORS = ("api", "yolo", "yolo-guided")
+LABEL_DETECTORS = ("heuristic", "yolo")
+
+
 class LabelDetector:
     """Labels and barcodes of one frame. Barcodes come from the Zivid barcode API via ``scanner``.
+
+    ``barcode_detector``: "api" (Zivid SDK, default), "yolo" (YOLO boxes only, nothing decoded) or
+    "yolo-guided" (only SDK linear candidates inside padded YOLO barcode boxes are decoded, and only matrix
+    codes inside them are kept). ``label_detector``: "heuristic" (label edges/paper growth/text blocks,
+    default) or "yolo" (YOLO label boxes). The YOLO boxes are passed to ``detect_frame``/``detect``.
 
     The scanner keeps one SDK detector alive between frames; call ``release()`` (or use ``with``) before the
     ``zivid.Application`` is released.
     """
 
-    def __init__(self, config: DetectorConfig | None = None, scanner: BarcodeScanner | None = None):
+    def __init__(self, config: DetectorConfig | None = None, scanner: BarcodeScanner | None = None,
+                 barcode_detector="api", label_detector="heuristic", guided_padding=0.15):
+        if barcode_detector not in BARCODE_DETECTORS:
+            raise ValueError(f"barcode_detector must be one of {BARCODE_DETECTORS}, got {barcode_detector!r}")
+        if label_detector not in LABEL_DETECTORS:
+            raise ValueError(f"label_detector must be one of {LABEL_DETECTORS}, got {label_detector!r}")
         self.config = config or DetectorConfig()
         self.scanner = scanner or BarcodeScanner()
-        self.candidates = []  # explanation of every SDK barcode result of the last detect() call
+        self.barcode_detector = barcode_detector
+        self.label_detector = label_detector
+        self.guided_padding = guided_padding  # YOLO barcode box enlargement (fraction) for yolo-guided
+        self.candidates = []  # explanation of every barcode result of the last detect() call
+        self.summary = {}  # barcode counts of the last detect() call (YOLO modes)
 
     def release(self):
         self.scanner.release()
@@ -494,11 +534,12 @@ class LabelDetector:
 
     # ---- public API
     def detect_frame(self, frame, plane: ConveyorPlane | None = None, mapping: PixelMapping | None = None,
-                     xyz=None, bgr=None, heights=None, finite=None, timings=None):
+                     xyz=None, bgr=None, heights=None, finite=None, timings=None, yolo_barcodes=(), yolo_labels=()):
         """Detect labels in a ``zivid.Frame`` (2D+3D) or ``zivid.Frame2D`` (no metric features).
 
         ``xyz``/``bgr`` may be passed when the caller already copied the point cloud / 2D image of this frame.
         ``heights``/``finite`` may reuse this frame's conveyor heights and finite-XYZ mask.
+        ``yolo_barcodes``/``yolo_labels`` are this frame's ``yolo_detector.YoloDetection`` boxes for the YOLO modes.
         Frames without a 2D image are rejected; the point-cloud colors are not a substitute for barcode scanning.
         """
         import zivid
@@ -508,13 +549,20 @@ class LabelDetector:
             bgr = frame_2d_bgr(frame_2d)
         if xyz is None and not isinstance(frame, zivid.Frame2D):
             xyz = frame.point_cloud().copy_data("xyz")
-        with timings.measure("barcode_scan") if timings is not None else nullcontext():
-            observations = self.scanner.scan(frame_2d)
-        return self.detect(bgr, observations, xyz=xyz, plane=plane, mapping=mapping,
-                           heights=heights, finite=finite, timings=timings)
+        observations = []
+        if self.barcode_detector != "yolo":
+            regions = None
+            if self.barcode_detector == "yolo-guided":
+                regions = [_pad_quad(code.corners_px, self.guided_padding) for code in yolo_barcodes]
+            with timings.measure("barcode_scan") if timings is not None else nullcontext():
+                observations = (self.scanner.scan(frame_2d) if regions is None
+                                else self.scanner.scan(frame_2d, regions=regions))
+        return self.detect(bgr, observations, xyz=xyz, plane=plane, mapping=mapping, heights=heights, finite=finite,
+                           timings=timings, yolo_barcodes=yolo_barcodes, yolo_labels=yolo_labels)
 
     def detect(self, bgr, observations, xyz=None, plane: ConveyorPlane | None = None,
-               mapping: PixelMapping | None = None, heights=None, finite=None, timings=None):
+               mapping: PixelMapping | None = None, heights=None, finite=None, timings=None, yolo_barcodes=(),
+               yolo_labels=()):
         """Build labels around the SDK barcode ``observations`` of the BGR image they were detected in.
 
         ``observations`` are ``barcode_scanner.BarcodeObservation`` results for this image (from
@@ -527,14 +575,20 @@ class LabelDetector:
             raise ValueError("Expected a BGR image with shape (H, W, 3).")
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         self.candidates = []
+        self.summary = {}
         barcodes, unconfirmed = self._barcodes(gray, observations)
+        if self.barcode_detector != "api":
+            barcodes, unconfirmed = self._yolo_barcodes(barcodes, unconfirmed, yolo_barcodes)
 
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (self.config.deink_kernel,) * 2)
         paper_lab = cv2.cvtColor(cv2.medianBlur(cv2.morphologyEx(bgr, cv2.MORPH_CLOSE, kernel), 7), cv2.COLOR_BGR2LAB)
         ink = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel) > 35
         paper_lab = paper_lab.astype(np.float32)
-        labels = self._build_labels(gray, paper_lab, ink, barcodes, unconfirmed)
-        if self.config.find_text_labels:
+        if self.label_detector == "yolo":
+            labels = self._yolo_labels(gray, paper_lab, ink, barcodes, unconfirmed, yolo_labels)
+        else:
+            labels = self._build_labels(gray, paper_lab, ink, barcodes, unconfirmed)
+        if self.config.find_text_labels and self.label_detector == "heuristic":
             surface = None
             if xyz is not None:
                 if heights is None:
@@ -595,14 +649,15 @@ class LabelDetector:
     def _record(self, barcode, metrics, status):
         record = {
             "id": len(self.candidates),
-            "source": "zivid",
+            "source": barcode.source,
             "kind": barcode.kind,
-            "sdk_box_px": [int(v) for v in barcode.sdk_box_px],
+            "sdk_box_px": None if barcode.sdk_box_px is None else [int(v) for v in barcode.sdk_box_px],
             "geometry": barcode.geometry,
             "center_px": [round(float(v), 1) for v in barcode.center_px],
             "corners_px": np.round(barcode.corners_px, 1).tolist(),
             "metrics": metrics,
-            "passed": [f"Zivid decoded {barcode.format}" if barcode.decoded else "Zivid linear barcode candidate"],
+            "passed": [f"Zivid decoded {barcode.format}" if barcode.decoded
+                       else "YOLO barcode box" if barcode.source == "yolo" else "Zivid linear barcode candidate"],
             "rejected_by": [],
             "status": status,
         }
@@ -610,6 +665,70 @@ class LabelDetector:
             record["text"] = barcode.text
         self.candidates.append(record)
         return record
+
+    def _yolo_barcodes(self, barcodes, unconfirmed, detections):
+        """Combine the SDK results with the YOLO barcode boxes (``yolo``/``yolo-guided`` modes).
+
+        A YOLO box that contains a decoded SDK code adds its confidence to that code. Otherwise the YOLO box
+        becomes an undecoded barcode (``geometry: yolo``) that may create a label, replacing an undecoded SDK
+        candidate inside it. Guided status: decoded / sdk_candidate_not_decoded / missed_by_sdk.
+        """
+        guided = self.barcode_detector == "yolo-guided"
+        counts = dict.fromkeys(("decoded", "sdk_candidate_not_decoded", "missed_by_sdk"), 0)
+        found = []
+        for detection in detections:
+            region = _pad_quad(detection.corners_px, self.guided_padding)
+            match = next((b for b in barcodes if b.yolo_confidence is None and _point_in_quad(b.center_px, region)),
+                         None)
+            if match is not None:
+                match.source, match.yolo_confidence, match.guided_status = "zivid+yolo", detection.confidence, "decoded"
+                counts["decoded"] += 1
+                continue
+            candidate = next((b for b in unconfirmed if _point_in_quad(b.center_px, region)), None)
+            status = "missed_by_sdk"
+            if candidate is not None:
+                unconfirmed = [code for code in unconfirmed if code is not candidate]
+                self.candidates[candidate.candidate_id]["status"] = "undecoded candidate, replaced by its YOLO box"
+                status = "sdk_candidate_not_decoded"
+            quad = _ordered_quad(detection.corners_px)
+            long_side, short_side = _quad_sides(quad)
+            code = Barcode(quad, "2d" if short_side >= 0.75 * long_side else "1d", geometry="yolo", source="yolo",
+                           yolo_confidence=detection.confidence, guided_status=status if guided else None)
+            code.candidate_id = self._record(code, {"confidence": round(detection.confidence, 3)},
+                                             f"YOLO barcode box ({status})" if guided else "YOLO barcode box")["id"]
+            if guided:
+                counts[status] += 1
+            found.append(code)
+        self.summary = {"barcode_detector": self.barcode_detector, "yolo_barcodes": len(detections)}
+        if guided:
+            self.summary.update(counts, sdk_only=getattr(self.scanner, "skipped_outside_regions", 0))
+        return barcodes + found, unconfirmed
+
+    def _yolo_labels(self, gray, paper_lab, ink, barcodes, unconfirmed, detections):
+        """Labels from the YOLO label boxes; each code joins the box containing its centre.
+
+        Decoded or YOLO codes outside every box keep a barcode + quiet-zone label (as in the heuristic mode);
+        undecoded SDK candidates outside every box are dropped. No text-only labels are added.
+        """
+        labels = []
+        for detection in detections:
+            quad = _ordered_quad(detection.corners_px)
+            labels.append(Label(quad, "yolo", _fill_quad(gray.shape, quad), yolo_confidence=detection.confidence))
+        confirmed = {id(barcode) for barcode in barcodes}
+        for barcode in barcodes + unconfirmed:
+            owner = next((label for label in labels if _point_in_quad(barcode.center_px, label.corners_px)), None)
+            if owner is not None:
+                owner.barcodes.append(barcode)
+            elif id(barcode) in confirmed:
+                labels.append(self._barcode_only_label(gray.shape, barcode))
+        for label in labels:
+            self._describe(gray, paper_lab, ink, label)
+        return labels
+
+    def _barcode_only_label(self, shape, barcode):
+        rect = cv2.minAreaRect(barcode.corners_px)
+        quiet_quad = _ordered_quad(cv2.boxPoints(_scale_rect(rect, self.config.quiet_zone_scale)))
+        return Label(quiet_quad, "barcode_only", _fill_quad(shape, quiet_quad), [barcode])
 
     def _link_candidates(self, labels):
         """Note in every candidate record which label the barcode ended up in."""
@@ -619,7 +738,7 @@ class LabelDetector:
                 record["label"] = index
                 record["label_boundary"] = label.boundary
         for record in self.candidates:
-            if "label" not in record and not record.get("text"):
+            if "label" not in record and not record.get("text") and record["status"].startswith("unconfirmed"):
                 record["status"] = "unconfirmed 1d candidate (not decoded, not inside a found label)"
 
     def explain_candidates(self, include_rejected=True):
@@ -667,9 +786,7 @@ class LabelDetector:
         """
         cfg = self.config
         quad = barcode.corners_px
-        rect = cv2.minAreaRect(quad)
-        quiet_quad = _ordered_quad(cv2.boxPoints(_scale_rect(rect, cfg.quiet_zone_scale)))
-        fallback = Label(quiet_quad, "barcode_only", _fill_quad(shape, quiet_quad), [barcode])
+        fallback = self._barcode_only_label(shape, barcode)
 
         u, v = quad[1] - quad[0], quad[3] - quad[0]
         length, height = float(np.linalg.norm(u)), float(np.linalg.norm(v))
@@ -900,7 +1017,7 @@ class LabelDetector:
         label.normal_xyz = normal.tolist()
         for barcode in label.barcodes:
             code_uv = to_label_plane(barcode.corners_px)
-            if barcode.geometry == "refined":
+            if barcode.geometry in ("refined", "yolo"):
                 barcode.length_mm, barcode.height_mm = _quad_sides(code_uv)
             barcode.center_xyz_mm = to_xyz(code_uv.mean(axis=0)).tolist()
         if plane is not None:
@@ -1006,7 +1123,7 @@ def label_similarity(a: Label, b: Label, size_tolerance_mm=10.0):
 def draw_labels(bgr, labels):
     canvas = bgr.copy()
     for index, label in enumerate(labels):
-        color = (0, 200, 0) if label.boundary == "paper_region" else (0, 165, 255)
+        color = {"paper_region": (0, 200, 0), "yolo": (255, 255, 0)}.get(label.boundary, (0, 165, 255))
         cv2.polylines(canvas, [np.round(label.corners_px).astype(np.int32)], True, color, 3)
         for barcode in label.barcodes:
             code_color = (0, 0, 255) if barcode.decoded else (255, 0, 0)

@@ -12,7 +12,8 @@ re-identifies the same package across frames.
 
 Supporting modules: [parcel_features.py](parcel_features.py) (segmentation and measurement),
 [label_features.py](label_features.py) (labels, belt plane, 2D↔3D mapping), [barcode_scanner.py](barcode_scanner.py)
-(Zivid barcode API) and [conveyor_color.py](conveyor_color.py) (moving-belt colour correction).
+(Zivid barcode API), [conveyor_color.py](conveyor_color.py) (moving-belt colour correction) and the optional
+[yolo_detector.py](yolo_detector.py) (trained YOLO model, section 4.6) and [report_figures.py](report_figures.py).
 
 ```
 .zdf frame (2D colour + 3D xyz)
@@ -349,6 +350,27 @@ Labels with only text (or with an unreadable code) are found from the print inst
   3. The label and barcode corners are mapped through it, which works even where edge points are missing.
   - This gives length, width, area and 3D centre, and relative to the belt the height, tilt and orientation.
 
+### 4.6 Optional YOLO detectors ([yolo_detector.py](yolo_detector.py))
+To compare the Zivid barcode API and the heuristics above with machine learning, each stage can use the
+YOLOv8s-OBB model trained in `../model_training` (classes `barcode`, `label`, `parcel`; rotated boxes in the 2D image;
+weights `batch16-best.pt`). The model runs once per frame on the full-resolution BGR image (~20 ms on the GPU at
+1280 px); the stages only select its boxes by class and confidence. The default stays the 3D + heuristic + API
+pipeline.
+
+| Stage | Option | Method |
+|---|---|---|
+| Parcels | `--parcel-detector yolo` | Each YOLO parcel box (most confident first) is mapped to the point-cloud grid. Inside it, the points above the height threshold and not already taken form one parcel (opening/closing, largest contour); the field-of-view check of 3.2 still marks partial parcels. Measurement (3.3) is unchanged, so touching parcels that the height map merges are split by the boxes. |
+| Labels | `--label-detector yolo` | YOLO label boxes are the labels (`boundary: "yolo"`). A barcode joins the box containing its centre; decoded or YOLO codes outside every box get a barcode-only label (4.3, step 3). No text-only labels (4.4). Description and 3D measurement (4.5) are unchanged. |
+| Barcodes | `--barcode-detector yolo` | YOLO barcode boxes only (`geometry: "yolo"`, `source: "yolo"`), not decoded; side ratio ≥ 0.75 → `2d`, else `1d`. The SDK is not called. |
+| Barcodes | `--barcode-detector yolo-guided` | YOLO boxes (lower threshold, 0.2) are padded by 15 %. The SDK still searches the **whole** frame (SDK 2.19 accepts only a whole `Frame2D`, no crop), but only linear candidates centred in a box are decoded and only matrix codes centred in a box are kept. Each YOLO box is then `decoded` (an SDK code lies in it; `source: "zivid+yolo"`), `sdk_candidate_not_decoded` (an undecoded SDK candidate lies in it; the YOLO box replaces it) or `missed_by_sdk`. |
+
+Guided decoding cannot read more codes than the API, because the SDK still finds the candidates. What it gives is fewer
+decode calls and false positives outside the boxes, and a per-box explanation of what the API missed. A true crop-and-
+rescan (e.g. upscaled crops of `missed_by_sdk` boxes) would need an SDK that accepts image crops or a second decoder.
+
+[compare_detectors.py](compare_detectors.py) runs presets of these options on the same frames and the same belt plane
+and scores the decoded values against `expected-barcodes.json`.
+
 ---
 
 ## 5. Frame assembly ([parcel_pipeline.py](parcel_pipeline.py), `FrameAnalyzer.analyze`)
@@ -365,8 +387,13 @@ Labels with only text (or with an unreadable code) are found from the print inst
   At least 25 % of the parcel must remain; otherwise the labels are kept and only paper is removed, and failing that
   the whole-parcel colour is kept. This way a box looks the same with or without its label showing.
 - **Output:** one JSON line per frame in `features.jsonl`: `file`, `timestamp`, `parcels`, `partial_parcels`,
-  `unassigned_labels`, `color_correction`. With `--debug`, every barcode result is printed, and candidate images and
-  JSON (`*_candidates.jpg/.json`) are saved.
+  `unassigned_labels`, `color_correction`, and `detectors` when a YOLO option is used (methods, weights SHA-256,
+  thresholds, inference time, guided counts). With `--debug`, every barcode result is printed, and candidate images
+  and JSON (`*_candidates.jpg/.json`) are saved.
+- **Report figures** (`--report-figures DIR`, [report_figures.py](report_figures.py)): for selected frames, every
+  step above is drawn from the analyzer's own intermediates (no second analysis) as `NN_<step>.png` plus a captioned
+  `panel.png`/`panel.pdf`. The 3D top view projects each parcel's points onto the belt plane at 1 mm per cell,
+  turned to the camera image orientation.
 
 **Annotated image** (`*_features.jpg`):
 

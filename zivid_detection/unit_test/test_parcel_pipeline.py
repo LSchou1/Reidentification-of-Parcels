@@ -15,6 +15,7 @@ import numpy as np
 from capture_sequence import capture_loop, parse_arguments as capture_arguments
 from conveyor_color import corrected_cloud_bgr, project, resample_colors, sample_bilinear
 from label_features import ConveyorPlane, PixelMapping
+from yolo_detector import DetectorOptions
 from parcel_features import Parcel, background_mask, empty_belt_mismatch, extract_parcels, get_parcel_hue_saturation
 from parcel_pipeline import (FrameAnalysis, FrameAnalyzer, ResultWriter, StageTimings, _init_saved_worker, assign_labels, main,
                              material_color, parse_arguments, saved_frame_results)
@@ -135,6 +136,18 @@ class ParcelFeatureTests(unittest.TestCase):
         self.assertEqual(len(parcels), 1)
         self.assertAlmostEqual(parcels[0].area_mm2, 10000, delta=600)
 
+    def test_yolo_regions_split_touching_parcels_that_the_height_map_merges(self):
+        xyz, plane = scene([(100, 100, 80, 100, 50.0), (100, 200, 80, 100, 40.0)])
+        self.assertEqual(len(extract_parcels(xyz, plane)), 1)
+        left, right = np.zeros(xyz.shape[:2], bool), np.zeros(xyz.shape[:2], bool)
+        left[95:185, 95:200] = True
+        right[95:185, 200:305] = True
+        parcels = sorted(extract_parcels(xyz, plane, regions=[left, right]), key=lambda p: p.center_px[0])
+        self.assertEqual([round(p.max_height_mm) for p in parcels], [50, 40])
+        for parcel in parcels:
+            self.assertAlmostEqual(parcel.length_mm, 100, delta=5)
+            self.assertAlmostEqual(parcel.width_mm, 80, delta=5)
+
     def test_red_hue_wraps_around_and_grey_has_no_hue(self):
         image = np.zeros((10, 20, 3), np.uint8)
         image[:, :10] = cv2.cvtColor(np.uint8([[[2, 200, 200]]]), cv2.COLOR_HSV2BGR)  # hue 4 deg
@@ -222,7 +235,7 @@ class PipelineTests(unittest.TestCase):
             with patch("parcel_pipeline.make_analyzer") as make:
                 self.assertEqual(main(["--output-dir", directory, "--empty-conveyor", str(folder)]), 0)
                 writer.call_args.args[0]()
-            make.assert_called_once_with(new, None)
+            make.assert_called_once_with(new, None, DetectorOptions())
 
     def test_baseline_capture_end_to_end(self):
         with TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
@@ -312,7 +325,7 @@ class PerformanceControlsTest(unittest.TestCase):
 
         saved_images = {}
 
-        def submit(fn, path, save_image):
+        def submit(fn, path, save_image, index):
             active.add(path)
             peak.append(len(active))
             saved_images[path] = save_image
