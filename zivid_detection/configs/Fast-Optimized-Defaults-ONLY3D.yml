@@ -1,0 +1,75 @@
+__version__: 27
+Settings:
+  Acquisitions:
+    - Acquisition:
+        Aperture: 2.59
+        Brightness: 2.5
+        ExposureTime: 800
+        Gain: 2.5
+  Color: __not_set__
+  Diagnostics:
+    Enabled: no
+  Engine: omni
+  Processing:
+    Color:
+      Balance:
+        Blue: __not_set__
+        Green: __not_set__
+        Red: __not_set__
+      Experimental:
+        Mode: __not_set__
+      Gamma: __not_set__
+    Filters:
+      Cluster:
+        Removal:
+          Enabled: yes
+          MaxNeighborDistance: 4
+          MinArea: 1200
+      Experimental:
+        ContrastDistortion:
+          Correction:
+            Enabled: no
+            Strength: 0.25
+          Removal:
+            Enabled: no
+            Threshold: 0.1
+      Hole:
+        Repair:
+          Enabled: yes
+          HoleSize: 0.5
+          Strictness: 1
+      Noise:
+        Removal:
+          Enabled: yes
+          Threshold: 1
+        Repair:
+          Enabled: yes
+        Suppression:
+          Enabled: yes
+      Outlier:
+        Removal:
+          Enabled: yes
+          Threshold: 20
+      Reflection:
+        Removal:
+          Enabled: yes
+          Mode: global
+      Smoothing:
+        Gaussian:
+          Enabled: yes
+          Sigma: 3
+    Resampling:
+      Mode: upsample2x2
+  RegionOfInterest:
+    Box:
+      Enabled: no
+      Extents: [-10, 100]
+      PointA: [0, 0, 0]
+      PointB: [0, 0, 0]
+      PointO: [0, 0, 0]
+    Depth:
+      Enabled: no
+      Range: [700, 1700]
+  Sampling:
+    Color: disabled
+    Pixel: by2x2

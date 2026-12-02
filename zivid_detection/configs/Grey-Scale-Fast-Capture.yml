@@ -1,0 +1,25 @@
+__version__: 9
+Settings2D:
+  Acquisitions:
+    - Acquisition:
+        Aperture: 2.59
+        Brightness: 0.7
+        ExposureTime: 4000
+        Gain: 4
+  Diagnostics:
+    Enabled: no
+  Processing:
+    Color:
+      Balance:
+        Blue: 1
+        Green: 1
+        Red: 1
+      Experimental:
+        Mode: automatic
+      Gamma: 1
+  Sampling:
+    Color: grayscale
+    Interval:
+      Duration: 10000
+      Enabled: no
+    Pixel: by2x2

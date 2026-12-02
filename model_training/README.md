@@ -132,6 +132,11 @@ git diff --cached --stat
 ```
 
 Node.js 22 is only needed for editor tests. MATLAB is optional. The commands above use synthetic images and need no private dataset.
+The repository checker also covers `zivid_detection/` and `examples/`, rejecting
+recordings, generated assets, license files, secrets, and notebook saved outputs.
+Published weights under each module's `models/` folder are permitted. Private
+assets can live under the root's ignored `data/model_training/`; pass
+`--data-root ../data/model_training` when using that location.
 There is no active GitHub Actions workflow: the shared repository root is kept
 to README and team module folders. Run these checks locally before pushing. Real-model smoke-test instructions
 are in [docs/verification.md](docs/verification.md).
