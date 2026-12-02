@@ -4,16 +4,21 @@ The commands to use **right now**. Every `python …` line in this file is check
 `unit_test/test_readme_commands.py`, so the tests fail if a command here no longer matches the scripts. How the
 detection works is explained in [PIPELINE_README.md](PIPELINE_README.md).
 
-Run everything from this folder with the project's virtual environment:
+## Setup (Windows PowerShell)
+
+Requires Python 3.13, the native Zivid SDK 2.19 and a Zivid license with barcode detection
+(see [SDK and license setup](docs/barcode_api.md)). No license or dataset is included in Git.
+Create the environment once in the repository root, then run everything from this folder:
 
 ```
-cd C:\LocalProject\Bachelor_Project\Zivid-V3
+py -3.13 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r zivid_detection\requirements-dev.txt
 .venv\Scripts\Activate.ps1
 cd zivid_detection
 ```
 
-Requires the Zivid SDK 2.19 Python package and a Zivid license with barcode detection
-(see [SDK and license setup](docs/barcode_api.md)). No license or dataset is included in Git.
+Datasets are expected under the ignored `../data/zivid/` folder; list the known ones with
+`python parcel_catalog.py --list-datasets`.
 
 ---
 
@@ -208,14 +213,9 @@ and a manual results worksheet. Captures and completed worksheets stay in ignore
 ..\.venv\Scripts\python.exe -m pytest unit_test -q
 ```
 
-Pre-migration baseline: 133 passed and five failures, including missing standstill
-settings, a default-settings path expectation, two experiment interval expectations
-(the scripts use 0.2 s but tests expect 0.5 s), and the missing real baseline capture.
-The migrated default-settings expectation now uses `configs/`; no replacement
-calibration or real fixture is supplied. Real baseline captures belong in
-`../data/zivid/fixtures/Standstill-Capture-Baseline`.
-Post-migration validation: 135 passed and four remaining pre-existing failures
-(missing standstill settings, the two interval expectations, and the missing real baseline).
+Known failures: tests that need `configs/Standstill-Defaults.yml` or a real baseline capture in
+`../data/zivid/fixtures/Standstill-Capture-Baseline` fail when those files are absent, and two
+camera-experiment tests still expect a 0.5 s capture interval while the scripts use 0.2 s.
 
 README command checks do not require private captures to exist in a fresh clone;
 maintained configuration paths must exist. Actual analysis requires the separately
@@ -223,4 +223,3 @@ supplied datasets and matching empty-belt recordings.
 Licensed real-capture checks also load expected barcode values from the ignored
 `../data/zivid/fixtures/expected-barcodes.json`; no real tracking numbers are
 included in committed tests.
-See [portable environment setup](../README.md) to recreate the ignored root `.venv`.
