@@ -11,7 +11,7 @@ SHA-256 hashes, sizes and the source experiment identifiers.
 | `batch24-best.pt` | Best checkpoint from 50 epochs, batch 24: validation mAP50–95 0.68915 at epoch 38. |
 
 Both fine-tuned models detect `barcode`, `label` and `parcel`, in that class order.
-The report configs select the corresponding bundled model for prediction when
+The report configs select the corresponding bundled model for prediction, validation and test when
 there is no local experiment checkpoint. An explicit `--weights` takes priority.
 Images, manual annotations and full experiment results are not included.
 

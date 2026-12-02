@@ -9,7 +9,7 @@ split_by_recording: true
 
 # Local pretrained OBB weights. They must be trained on our classes first.
 weights: models/yolov8s-obb.pt
-prediction_weights: models/batch24-best.pt
+trained_weights: models/batch24-best.pt
 device: auto                 # CUDA, then MPS, then CPU; override with --device.
 imgsz: 1280
 confidence: 0.35             # Prediction default; train selects confidence on validation.

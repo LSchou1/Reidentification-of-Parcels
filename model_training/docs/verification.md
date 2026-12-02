@@ -3,7 +3,7 @@
 ## Checks performed during the cleanup
 
 - Fresh Python 3.12 environment installed from `requirements-dev.txt`; `pip check` passed.
-- 20 Python tests passed: split integrity, exact polygon IoU, report counts, validation
+- 30 Python tests passed: split integrity, exact polygon IoU, report counts, validation
   before test, matching model/dataset provenance, moved datasets, old path compatibility,
   best-epoch analysis and refusal to overwrite private assets.
 - JavaScript editor tests passed: rotation, undo, edge handling, draft restore and failed saves.
@@ -28,6 +28,20 @@ modification times. An additional full raw-image scan was stopped because reads
 of the existing cloud-backed files were slow; this is not a claim that every raw
 image was decoded again. The training/evaluation execution checks above used a
 separate local dataset and did complete.
+
+## Follow-up cleanup
+
+- Training model paths are independent of the private data root. A real one-epoch
+  CPU run with an external asset root completed training, validation and test.
+- Bundled-model validation and test completed using a separate frozen dataset without
+  master annotation JSON files. A threshold report from another model was rejected.
+- Repeated predictions produced separate output folders. Explicit output paths worked,
+  and existing output folders were rejected.
+- All 4,246 files under the original local `data/` retained their sizes and modification
+  times. Report experiments were not rerun or overwritten.
+- Retired root `models/`, `weights/` and `exports/` were moved to a sibling archive outside
+  the repository. The retired root virtual environment and cache-only `src/` and `tests/`
+  directories were removed. The active environment remains in `model_training/.venv/`.
 
 ## Repeat checks
 

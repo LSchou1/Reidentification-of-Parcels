@@ -122,14 +122,14 @@ def test_analysis_selects_best_epoch_not_last_and_keeps_source(tmp_path):
 
 def test_importer_refuses_overwriting_existing_assets(tmp_path):
     source, target = tmp_path / 'source', tmp_path / 'target'
-    for root in (source, target):
-        (root / 'models').mkdir(parents=True)
-    (source / 'models/yolov8s-obb.pt').write_bytes(b'new')
-    weight = target / 'models/yolov8s-obb.pt'
-    weight.write_bytes(b'keep')
+    image = Path('data/raw/Single_label_up/image.png')
+    (source / image).parent.mkdir(parents=True)
+    (target / image).parent.mkdir(parents=True)
+    (source / image).write_bytes(b'new')
+    (target / image).write_bytes(b'keep')
     with pytest.raises(ValueError, match='Refusing to overwrite'):
         import_assets(source, target)
-    assert weight.read_bytes() == b'keep'
+    assert (target / image).read_bytes() == b'keep'
 
 
 @pytest.mark.parametrize('batch', [16, 24])
