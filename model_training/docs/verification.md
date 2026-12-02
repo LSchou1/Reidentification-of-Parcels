@@ -23,6 +23,12 @@ check alone does not establish that the other platforms have passed. No root-lev
 GitHub Actions workflow is installed, to respect the shared repository layout. Full 50-epoch experiments were not repeated during
 cleanup, and the historical batch-16 test report was not created or altered.
 
+The 4,267 original local data/model files were preserved with unchanged sizes and
+modification times. An additional full raw-image scan was stopped because reads
+of the existing cloud-backed files were slow; this is not a claim that every raw
+image was decoded again. The training/evaluation execution checks above used a
+separate local dataset and did complete.
+
 ## Repeat checks
 
 ```sh
