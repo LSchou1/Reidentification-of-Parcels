@@ -9,8 +9,9 @@ from .placement import placements_from_yolo
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, required=True, help='One image or a folder of images')
-    parser.add_argument('--output', type=Path, required=True, help='New JSON file')
-    parser.add_argument('--weights', type=Path, default=Path(__file__).resolve().parents[1]
+    parser.add_argument('--output', type=Path, default=Path(__file__).resolve().parents[2]
+                        / 'tmp/label_placement/placements.json', help='New JSON file')
+    parser.add_argument('--weights', type=Path, default=Path(__file__).resolve().parents[2]
                         / 'model_training/models/batch16-best.pt')
     parser.add_argument('--confidence', type=float, default=0.35)
     parser.add_argument('--device', default='cpu')

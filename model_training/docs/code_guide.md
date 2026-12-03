@@ -14,7 +14,6 @@ følge denne del. Koden bruger engelske navne, så de passer til Python og YOLO.
 | `src/obb_evaluation.py` | Matching af bokse, precision, recall, F1 og rapporter. |
 | `src/obb_analysis.py` | Kurver og valg af bedste epoch fra `results.csv`. |
 | `src/obb_gallery.py` | Generering af siden til annotationseditoren. |
-| `tests/` | Små eksempler på forventet adfærd og fejl, der skal afvises. |
 
 ## Følg én træning fra start til slut
 
@@ -62,17 +61,3 @@ klasserne også være ens; til confusion matrix kan klasserne være forskellige.
 Eksempel: 8 matches, 2 ekstra predictions og 4 oversete annoteringer giver
 precision `8 / (8 + 2) = 0,80` og recall `8 / (8 + 4) ≈ 0,67`.
 F1 kombinerer de to mål. `scores()` returnerer både tællinger og scores.
-
-## Små ændringer og kontrol
-
-Ændr træningsindstillinger i YAML. Hvis du ændrer Python-koden, kør fra
-`model_training/` med projektets Python-miljø:
-
-```sh
-python -m pytest -q
-```
-
-Brug et nyt `run_name` til en ny træning. Et eksisterende datasplit eller en gammel
-resultatmappe skal ikke overskrives for at afprøve en kodeændring. Små syntetiske
-testdata kan kontrollere koden; de siger ikke noget om modellens kvalitet på rigtige
-pakker.

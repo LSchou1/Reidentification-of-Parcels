@@ -139,34 +139,10 @@ src/obb_*.py                Dataset, training, evaluation, gallery and curve ana
 src/obb_editor.js           Browser annotation editor
 analysis/matlab/           MATLAB source; no saved figures or private data
 scripts/                   Local asset import and Git privacy check
-tests/                     Synthetic-data Python tests and JavaScript editor tests
 data/                      Local images, annotations, frozen datasets and results
 models/                    Published pretrained and batch 16/24 checkpoints
 ```
 
-The original data/output layout is retained so existing reports and the external
-MATLAB Live Script keep working. `tmp/`, `.venv/` and `exports/` are local and ignored.
-Python dependencies are installed normally; no code is loaded from `tmp/`.
+Experiment datasets, checkpoints and metrics are stored persistently under the private asset root in `data/output/obb/`.
 
-## Development and pre-push checks
-
-```sh
-python -m pip install -r requirements-dev.txt
-python -m pytest -q
-node tests/test_obb_editor.js
-python scripts/check_repository.py
-git diff --cached --stat
-```
-
-Node.js 22 is only needed for editor tests. MATLAB is optional. The commands above use synthetic images and need no private dataset.
-The repository checker also covers `zivid_detection/` and `examples/`, rejecting
-recordings, generated assets, license files, secrets, and notebook saved outputs.
-Published weights under each module's `models/` folder are permitted. Private
-assets can live under the root's ignored `data/model_training/`; pass
-`--data-root ../data/model_training` when using that location.
-There is no active GitHub Actions workflow: the shared repository root is kept
-to README and team module folders. Run these checks locally before pushing. Real-model smoke-test instructions
-are in [docs/verification.md](docs/verification.md).
-
-The source-only snapshot before cleanup is branch `backup/pre-cleanup-20261202`.
-[Migration notes](docs/migration.md) explain the removed legacy code and preserved assets.
+Run `python scripts/check_repository.py` to check the Git index for private assets.

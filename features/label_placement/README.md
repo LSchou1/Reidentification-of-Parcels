@@ -9,7 +9,7 @@ ny træning. Både centrum og de fire hjørner gemmes i pakkens lokale koordinat
 Kør fra repositoryets rod med miljøet fra `model_training`:
 
 ```sh
-model_training/.venv/bin/python -m label_placement --source /sti/til/billeder --output label_placement/output/placements.json
+model_training/.venv/bin/python -m features.label_placement --source /sti/til/billeder --output tmp/label_placement/placements.json
 ```
 
 På Windows bruges `model_training\.venv\Scripts\python.exe` i stedet.
@@ -21,7 +21,7 @@ Hvis det generelle detection-system allerede har kørt YOLO, skal modellen ikke
 køres igen. Send hvert Results-objekt direkte til:
 
 ```python
-from label_placement import placements_from_yolo
+from features.label_placement import placements_from_yolo
 
 features = placements_from_yolo(result)
 ```
@@ -29,7 +29,7 @@ features = placements_from_yolo(result)
 Eller brug koordinater direkte:
 
 ```python
-from label_placement import extract_placements
+from features.label_placement import extract_placements
 
 features = extract_placements([
     {'class': 'parcel', 'points': [[0, 0], [200, 0], [200, 100], [0, 100]]},
@@ -65,9 +65,3 @@ med denne simple 2D-feature.
 
 Tilknytning bygger kun på objektets centrum. Fejlagtige bokse eller en skjult
 pakke kan derfor stadig give en forkert tilknytning. Barcodes afkodes ikke.
-
-## Test
-
-```sh
-model_training/.venv/bin/python -m pytest label_placement/test_placement.py -q
-```

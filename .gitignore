@@ -37,3 +37,6 @@
 **/.ipynb_checkpoints/
 **/.coverage
 **/htmlcov/
+
+# Disposable local outputs and one-off tests.
+/tmp/
