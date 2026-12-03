@@ -43,6 +43,18 @@ def parcel_frame(points):
     return axes, minimum, size
 
 
+def _relative_coordinates(points, frame):
+    axes, minimum, size = frame
+    return (points @ axes - minimum) / size
+
+
+def position_on_parcel(parcel_points, object_points):
+    """Return the centre of one label or barcode as [u, v] within a parcel OBB."""
+    frame = parcel_frame(box_points(parcel_points))
+    centre = box_points(object_points).mean(axis=0)
+    return _relative_coordinates(centre, frame).tolist()
+
+
 def extract_placements(detections):
     """Return per-parcel positions plus objects without an unambiguous owner.
 
@@ -52,7 +64,7 @@ def extract_placements(detections):
     """
     parcels = []
     objects = []
-    frames = []
+    parcel_frames = []
     for index, detection in enumerate(detections):
         category = detection['class']
         if category not in ('parcel', 'label', 'barcode'):
@@ -61,9 +73,9 @@ def extract_placements(detections):
         item = {'detection_index': index, 'class': category, 'points': points.tolist(),
                 'confidence': detection.get('confidence')}
         if category == 'parcel':
-            frames.append(parcel_frame(points))
             item['items'] = []
             parcels.append(item)
+            parcel_frames.append((item, parcel_frame(points)))
         else:
             objects.append((item, points))
 
@@ -71,21 +83,20 @@ def extract_placements(detections):
     for item, points in objects:
         centre = points.mean(axis=0)
         candidates = []
-        for parcel_index, (axes, minimum, size) in enumerate(frames):
-            centre_uv = (centre @ axes - minimum) / size
+        for parcel, frame in parcel_frames:
+            centre_uv = _relative_coordinates(centre, frame)
             if np.all(centre_uv >= -1e-8) and np.all(centre_uv <= 1 + 1e-8):
-                candidates.append((parcel_index, centre_uv))
+                candidates.append((parcel, frame, centre_uv))
         if len(candidates) != 1:
             item['reason'] = 'no_parcel' if not candidates else 'overlapping_parcels'
-            item['candidate_parcel_indices'] = [parcels[index]['detection_index']
-                                                for index, _ in candidates]
+            item['candidate_parcel_indices'] = [parcel['detection_index']
+                                                for parcel, _, _ in candidates]
             unassigned.append(item)
             continue
-        parcel_index, centre_uv = candidates[0]
-        axes, minimum, size = frames[parcel_index]
+        parcel, frame, centre_uv = candidates[0]
         item['center_uv'] = centre_uv.tolist()
-        item['corners_uv'] = ((points @ axes - minimum) / size).tolist()
-        parcels[parcel_index]['items'].append(item)
+        item['corners_uv'] = _relative_coordinates(points, frame).tolist()
+        parcel['items'].append(item)
     return {'parcels': parcels, 'unassigned': unassigned}
 
 

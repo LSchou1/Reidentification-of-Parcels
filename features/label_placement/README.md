@@ -29,7 +29,7 @@ features = placements_from_yolo(result)
 Eller brug koordinater direkte:
 
 ```python
-from features.label_placement import extract_placements
+from features.label_placement import extract_placements, position_on_parcel
 
 features = extract_placements([
     {'class': 'parcel', 'points': [[0, 0], [200, 0], [200, 100], [0, 100]]},
@@ -65,3 +65,6 @@ med denne simple 2D-feature.
 
 Tilknytning bygger kun på objektets centrum. Fejlagtige bokse eller en skjult
 pakke kan derfor stadig give en forkert tilknytning. Barcodes afkodes ikke.
+
+Hvis du allerede ved, hvilken pakke et objekt hører til, giver
+`position_on_parcel(parcel_points, object_points)` objektets centrum som `[u, v]`.
