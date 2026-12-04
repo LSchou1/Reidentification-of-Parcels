@@ -2,6 +2,8 @@
 import cv2
 import numpy as np
 
+from ..helpers import measure
+
 
 def contour(points):
     """Make an OpenCV contour from image-pixel vertices in boundary order."""
@@ -23,18 +25,6 @@ def _filled_mask(image_shape, boundaries):
     return mask
 
 
-def _lab_stats(lab_image, boundary, excluded):
-    mask = _filled_mask(lab_image.shape, [boundary])
-    box_pixels = cv2.countNonZero(mask)
-    mask[excluded != 0] = 0
-    used_pixels = cv2.countNonZero(mask)
-    return {
-        'box_pixels': box_pixels,
-        'used_pixels': used_pixels,
-        'mean_lab': list(cv2.mean(lab_image, mask=mask)[:3]) if used_pixels else None,
-    }
-
-
 def _to_lab8(image):
     if image.dtype != np.uint8 or image.ndim != 3 or image.shape[2] != 3:
         raise ValueError("Expected a uint8 BGR image with three channels.")
@@ -45,7 +35,7 @@ def average_lab(image, boundary, excluded=()):
     """Return the Lab8 mean of one region after masking the supplied sticker polygons."""
     lab_image = _to_lab8(image)
     excluded_mask = _filled_mask(image.shape, map(sticker_contour, excluded))
-    return _lab_stats(lab_image, contour(boundary), excluded_mask)['mean_lab']
+    return measure(lab_image, contour(boundary), excluded_mask)['mean_lab']
 
 
 def average_colors(image, detections):
@@ -66,7 +56,7 @@ def average_colors(image, detections):
 
     def describe(category, item, boundary, excluded_mask):
         return {'class': category, 'detection_index': item['detection_index'],
-                **_lab_stats(lab_image, boundary, excluded_mask)}
+                **measure(lab_image, boundary, excluded_mask)}
 
     results = []
     for parcel in parcels:

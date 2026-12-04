@@ -21,6 +21,18 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
+import _feature_path
+from features.highest_point import measure_parcel_highest_point
+from features.parcel_area import _visible_area_mm2, get_parcel_area, measure_parcel_area
+from features.parcel_circumference import get_parcel_circumference, measure_parcel_circumference
+from features.parcel_color import median_lab
+from features.parcel_dimensions import measure_parcel_dimensions
+from features.parcel_height import measure_parcel_height
+from features.parcel_hsv import get_parcel_hue_saturation
+from features.parcel_orientation import measure_parcel_orientation
+from features.parcel_position import measure_footprint_center, measure_parcel_center
+from features.parcel_volume import measure_parcel_volume
+
 
 @dataclass
 class ParcelConfig:
@@ -266,36 +278,6 @@ def get_region_contours(height_map, regions, config: ParcelConfig | None = None,
     return result
 
 
-def get_parcel_circumference(parcel_contour):
-    return cv2.arcLength(parcel_contour, True)
-
-
-def get_parcel_area(parcel_contour):
-    return cv2.contourArea(parcel_contour)
-
-
-def get_parcel_hue_saturation(color_img, parcel_mask, min_saturation=40, min_value=40, color_hsv=None):
-    """Return (hue_deg, mean_saturation, mean_value, colored_fraction) inside a bool mask.
-
-    ``color_img`` is BGR, aligned with the mask. Hue is the circular mean over saturated, non-dark pixels
-    (OpenCV hue 0-179 -> degrees 0-360) and ``None`` if fewer than 5 % of the pixels are coloured.
-    """
-    hsv = (cv2.cvtColor(color_img, cv2.COLOR_BGR2HSV) if color_hsv is None else color_hsv)[parcel_mask]
-    if len(hsv) == 0:
-        return None, None, None, None
-    hue = hsv[:, 0].astype(np.float64) * 2.0
-    saturation = hsv[:, 1].astype(np.float64)
-    value = hsv[:, 2].astype(np.float64)
-    colored = (saturation >= min_saturation) & (value >= min_value)
-    colored_fraction = float(colored.mean())
-    hue_deg = None
-    if colored_fraction >= 0.05:
-        radians = np.radians(hue[colored])
-        weights = saturation[colored]
-        hue_deg = float(np.degrees(np.arctan2(np.sum(weights * np.sin(radians)), np.sum(weights * np.cos(radians)))) % 360.0)
-    return hue_deg, float(saturation.mean()), float(value.mean()), colored_fraction
-
-
 # ---------------------------------------------------------------------------------------- pipeline
 def height_map(xyz, plane):
     """Height above the conveyor in mm (float32, NaN where the camera has no point)."""
@@ -360,14 +342,10 @@ def measure_parcel(parcel: Parcel, xyz, heights, plane, color_img=None, config: 
                                candidate=parcel_index, valid_points=int(inside.sum()))
         return
     parcel_heights = heights[inside]
-    parcel.max_height_mm = float(np.percentile(parcel_heights, 99))
-    parcel.mean_height_mm = float(parcel_heights.mean())
-    parcel.center_xyz_mm = xyz[inside].mean(axis=0).tolist()
+    measure_parcel_height(parcel, parcel_heights)
+    measure_parcel_center(parcel, xyz, inside)
 
-    smoothed = cv2.medianBlur(np.where(inside, heights, 0.0).astype(np.float32), 5)
-    row, column = np.unravel_index(np.argmax(np.where(inside, smoothed, -np.inf)), smoothed.shape)
-    parcel.highest_point_px = (int(row), int(column))
-    parcel.highest_point_xyz_mm = xyz[row, column].tolist()
+    measure_parcel_highest_point(parcel, xyz, heights, inside)
 
     cell = config.top_view_mm
     hit, cell_heights, origin = _top_view(plane.to_plane_coords(xyz[inside]), cell)
@@ -375,16 +353,12 @@ def measure_parcel(parcel: Parcel, xyz, heights, plane, color_img=None, config: 
     outline = max(contours, key=cv2.contourArea)
     footprint = np.zeros_like(hit)
     cv2.drawContours(footprint, [outline], -1, 1, -1)
-    parcel.area_mm2 = float(footprint.sum() * cell * cell)
-    parcel.circumference_mm = float(cv2.arcLength(outline, True) * cell)
+    measure_parcel_area(parcel, footprint, cell)
+    measure_parcel_circumference(parcel, outline, cell)
     rect = cv2.minAreaRect(outline)
-    (w, h) = rect[1]
-    parcel.length_mm, parcel.width_mm = float(max(w, h) * cell), float(min(w, h) * cell)
-    corners = cv2.boxPoints(rect)
-    edges = [corners[1] - corners[0], corners[2] - corners[1]]
-    long_edge = max(edges, key=np.linalg.norm)  # grid x/y are conveyor x/y, so this angle is in conveyor XY
-    parcel.orientation_deg = (float(np.degrees(np.arctan2(long_edge[1], long_edge[0]))) + 90.0) % 180.0 - 90.0
-    parcel.center_plane_mm = (origin + (np.asarray(rect[0]) + 0.5) * cell).tolist()
+    measure_parcel_dimensions(parcel, rect, cell)
+    measure_parcel_orientation(parcel, rect)
+    measure_footprint_center(parcel, origin, rect, cell)
     if diagnostics is not None and diagnostics.wants("parcels"):
         footprint_image = cv2.cvtColor(footprint.astype(np.uint8) * 255, cv2.COLOR_GRAY2BGR)
         cv2.drawContours(footprint_image, [outline], -1, (0, 255, 0), 1)
@@ -396,9 +370,7 @@ def measure_parcel(parcel: Parcel, xyz, heights, plane, color_img=None, config: 
                            height_99th_mm=parcel.max_height_mm, mean_height_mm=parcel.mean_height_mm,
                            volume_cm3=parcel.volume_cm3, highest_point_px=parcel.highest_point_px)
 
-    # Empty cells inside the outline (holes in the point cloud) get the median parcel height.
-    footprint_heights = np.where(cell_heights > 0, cell_heights, np.median(parcel_heights))[footprint.astype(bool)]
-    parcel.volume_cm3 = float(footprint_heights.sum() * cell * cell / 1000.0)
+    measure_parcel_volume(parcel, footprint, cell_heights, parcel_heights, cell)
 
     if color_img is not None:
         parcel.hue_deg, parcel.saturation, parcel.value, parcel.colored_fraction = get_parcel_hue_saturation(
@@ -407,12 +379,6 @@ def measure_parcel(parcel: Parcel, xyz, heights, plane, color_img=None, config: 
         lab = median_lab(color_img, parcel.mask, color_lab)
         if lab is not None:
             parcel.color_lab = lab
-
-
-def median_lab(color_img, mask, color_lab=None):
-    """Median CIE-LAB (OpenCV 8-bit scale) of the BGR pixels under ``mask``, or None if it is empty."""
-    lab = (cv2.cvtColor(color_img, cv2.COLOR_BGR2LAB) if color_lab is None else color_lab)[mask]
-    return np.median(lab, axis=0).astype(float).tolist() if len(lab) else None
 
 
 @dataclass
@@ -434,16 +400,6 @@ class PartialParcel:
             "clipped": self.sides,
             "visible_area_mm2": None if self.area_mm2 is None else round(float(self.area_mm2)),
         }
-
-
-def _visible_area_mm2(contour, xyz, plane):
-    points = contour.reshape(-1, 2)
-    outline = xyz[points[:, 1], points[:, 0]]
-    outline = outline[np.all(np.isfinite(outline), axis=1)]
-    if len(outline) < 3:
-        return None
-    flat = plane.to_plane_coords(outline)[:, :2].astype(np.float32)
-    return float(cv2.contourArea(cv2.convexHull(flat)))
 
 
 def extract_parcels(xyz, plane, color_img=None, config: ParcelConfig | None = None, ignore_mask=None,
