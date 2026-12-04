@@ -29,7 +29,8 @@ def _paper_mask(color_lab, min_l, max_ab):
 
 
 def material_color(parcel: Parcel, labels: list[Label], cloud_bgr, mapping: PixelMapping, min_fraction=0.25,
-                   paper_min_l=_PAPER_MIN_L, paper_max_ab=_PAPER_MAX_AB, color_lab=None, paper_mask=None):
+                   paper_min_l=_PAPER_MIN_L, paper_max_ab=_PAPER_MAX_AB, color_lab=None, paper_mask=None,
+                   diagnostics=None, parcel_index=None):
     """Set ``parcel.color_lab`` to the colour of the parcel material, without its labels.
 
     White labels pull the median colour of a box towards white, so the same box flipped onto its bare side
@@ -48,7 +49,23 @@ def material_color(parcel: Parcel, labels: list[Label], cloud_bgr, mapping: Pixe
     if paper_mask is None:
         paper_mask = _paper_mask(color_lab, paper_min_l, paper_max_ab)
     minimum = min_fraction * np.count_nonzero(parcel.mask)
-    for material in (parcel.mask & ~covered & ~paper_mask, parcel.mask & ~covered):
+    candidates = (parcel.mask & ~covered & ~paper_mask, parcel.mask & ~covered)
+    for candidate_index, material in enumerate(candidates):
         if np.count_nonzero(material) >= minimum:
             parcel.color_lab = median_lab(cloud_bgr, material, color_lab)
+            if diagnostics is not None and diagnostics.wants("assembly"):
+                panels = np.hstack([parcel.mask.astype(np.uint8) * 255, covered.astype(np.uint8) * 255,
+                                    paper_mask.astype(np.uint8) * 255, material.astype(np.uint8) * 255])
+                diagnostics.record(
+                    "assembly", "material_color", image=panels,
+                    status="completed" if candidate_index == 0 else "fallback",
+                    explanation=("Parcel material colour excludes labels and white paper." if candidate_index == 0
+                                 else "Too little material remained after paper removal; retained all non-label pixels."),
+                    parcel=parcel_index, strategy="labels_and_paper" if candidate_index == 0 else "labels_only",
+                    selected_fraction=float(np.count_nonzero(material) / max(np.count_nonzero(parcel.mask), 1)),
+                    minimum_fraction=min_fraction, color_lab=parcel.color_lab)
             return
+    if diagnostics is not None and diagnostics.wants("assembly"):
+        diagnostics.record("assembly", "material_color", status="fallback",
+                           explanation="Too little material remained after exclusions; retained the existing parcel colour.",
+                           parcel=parcel_index, minimum_fraction=min_fraction)

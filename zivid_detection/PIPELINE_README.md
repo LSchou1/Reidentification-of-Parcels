@@ -465,6 +465,26 @@ a black vs. dark-grey bag measures about 14.
 5. **Already catalogued:** a frame whose file is already in the catalog is skipped, so re-running never creates
    duplicates. `--max-age` can drop packages not seen for N seconds.
 
+### Inspection-only visualisation
+
+`inspect_pipeline.py` is an explicitly invoked offline viewer for one saved ZDF. It calls the same analyzer and
+detection logic, but supplies an optional diagnostics collector and writes only to a new folder under
+`../data/zivid/inspection/`. The regular `parcel_pipeline.py` / `parcel_catalog.py` entry points do not enable
+diagnostic collection; inspection never calls their writers, dataset cleanup or camera-capture paths.
+
+The report groups actual intermediates by selected workflow: empty-belt plane and masks, height threshold and
+morphology, field-of-view classification, parcel measurement footprint, barcode outcomes, print suppression,
+barcode-edge searches, paper-growth checks, text-label candidate checks, label geometry and parcel assignment.
+Each evidence item records its status and relevant values/limits; YOLO branches are recorded as selected, and
+heuristic branch evidence is present only when it ran. The matching workflow replays ordered `features.jsonl`
+records through the target frame into a fresh in-memory catalog; it does not use a saved catalog's package state.
+The report checks whether target-frame records match the re-analysis before relating replayed IDs to detections.
+
+This visualisation cannot reveal internal Zivid SDK barcode-detector operations or greyscale trigger decisions
+whose monitoring frames were not saved. To avoid shared CPU/GPU/disk contention, run it offline rather than beside
+production cataloging. See the [usage guide](README.md#43-offline-workflow-inspector-separate-from-cataloging)
+for commands and provenance limits.
+
 ---
 
 ## Outputs (`../data/zivid/results/Results-Catalog/<dataset>/`)

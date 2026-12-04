@@ -141,6 +141,34 @@ For frame 1 and then every `--report-every N`th frame, `DIR/<frame>/` gets `01_i
 outlines, labels, label-to-parcel, 3D top view, result) and a captioned `panel.png` + `panel.pdf`. Works with
 every detector option; needs matplotlib from `requirements-yolo.txt`.
 
+### 4.3 Offline workflow inspector (separate from cataloging)
+
+Inspect one saved frame without invoking catalog writers, resetting results or changing a production catalog:
+
+```
+python inspect_pipeline.py --input ..\data\zivid\raw\MyCapture.zdf --empty-conveyor ..\data\zivid\raw\MyEmptyBelt --workflow labels
+python inspect_pipeline.py --input ..\data\zivid\raw\MyCapture.zdf --empty-conveyor ..\data\zivid\raw\MyEmptyBelt --workflow parcels --workflow labels --workflow assembly
+python inspect_pipeline.py --input ..\data\zivid\raw\MyCapture.zdf --empty-conveyor ..\data\zivid\raw\MyEmptyBelt --features ..\data\zivid\results\Results-Catalog\Standstill\features.jsonl --catalog-settings ..\data\zivid\results\Results-Catalog\Standstill\parcel_catalog.json --workflow matching
+```
+
+The inspector is an explicit offline command: it reuses the analyzer and matching logic but stores replay state only
+in memory. It does not call the production catalog workflow, open a camera, write features/catalogs, or delete results.
+Every invocation creates a new, collision-resistant report folder under the ignored
+`../data/zivid/inspection/`; existing reports are never overwritten. The default workflow is `all`; `--workflow`
+can be repeated to select `calibration`, `color`, `parcels`, `barcodes`, `labels`, `assembly` or `matching`.
+Selected workflows may run prerequisite computations, but only selected evidence is saved. The report contains
+individual stage images, workflow panels and `evidence.json` with statuses, settings and decision details.
+For matching, `--features` must contain ordered records through the selected frame. The inspector replays those
+records into a fresh in-memory catalog; `--catalog-settings` optionally reads comparison settings from a catalog
+file, but never loads or changes that file's package state. It compares the saved target record with the new frame
+analysis before linking IDs; mismatches are reported, not linked. Missing history/settings limit historical
+fidelity and are identified in the report.
+
+The report covers saved-frame analysis and re-identification only. It does not inspect the greyscale acquisition
+trigger; those monitoring frames are not retained by the capture workflow. Run offline, not concurrently with
+production cataloging on the same machine, to avoid resource contention. The Zivid SDK's internal barcode detector
+steps are opaque; the report explains the SDK results and the pipeline's subsequent decisions.
+
 ## 5. Greyscale-triggered continuous capture
 
 ```
@@ -226,7 +254,7 @@ or the offline pipeline's `--speed`/`--conveyor-transform` options (section 4).
 
 The old continuous runner's `--empty-conveyor`, `--workers`, `--queue-size`, `--save-frames`/`--no-save-frames`,
 `--speed` and `--conveyor-transform` options are removed. Live features, catalogs and annotated images are no longer
-produced. Other capture entry points still default to the missing `configs/Standstill-Defaults.yml`; pass their settings explicitly.
+produced. Other capture entry points default to `configs/Fast-Optimized-Defaults.yml`, the baseline for all captures.
 Their default capture output is now `../data/zivid/raw/Test-Captures1`.
 The catalog's non-manifest default output is `../data/zivid/results/Results-Catalog`.
 
@@ -261,9 +289,8 @@ and a manual results worksheet. Captures and completed worksheets stay in ignore
 ..\.venv\Scripts\python.exe -m pytest unit_test -q
 ```
 
-Known failures: tests that need `configs/Standstill-Defaults.yml` or a real baseline capture in
-`../data/zivid/fixtures/Standstill-Capture-Baseline` fail when those files are absent, and two
-camera-experiment tests still expect a 0.5 s capture interval while the scripts use 0.2 s.
+Known failures: the end-to-end test needs a real baseline capture in
+`../data/zivid/fixtures/Standstill-Capture-Baseline` and fails when it is absent.
 
 README command checks do not require private captures to exist in a fresh clone;
 maintained configuration paths must exist. Actual analysis requires the separately

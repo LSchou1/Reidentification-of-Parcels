@@ -466,14 +466,19 @@ class ParcelCatalog:
                 best = (confidence, details)
         return best
 
-    def add_frame(self, file, observations: list[dict]):
+    def add_frame(self, file, observations: list[dict], diagnostics=None):
         """Add all parcels of one frame. Returns [(package id, confidence or None, reason)] per parcel."""
         from scipy.optimize import linear_sum_assignment
 
         file = str(file)
         if _same_file_key(file) in self.files:  # re-running on the same captures must not create duplicates
-            return [(p.id, None, "already in catalog") for p in self.parcels for s in p.sightings
-                    if _same_file_key(s.file) == _same_file_key(file)]
+            results = [(p.id, None, "already in catalog") for p in self.parcels for s in p.sightings
+                       if _same_file_key(s.file) == _same_file_key(file)]
+            if diagnostics is not None and diagnostics.wants("matching"):
+                diagnostics.record("matching", "catalog_replay", status="not applicable",
+                                   explanation="This frame is already present in the in-memory replay history.",
+                                   frame=file)
+            return results
         scores = np.zeros((len(observations), len(self.parcels)))
         details = {}
         for i, observation in enumerate(observations):
@@ -519,6 +524,16 @@ class ParcelCatalog:
                                              breakdown))
             results.append((stored.id, confidence, reason))
         self.remove_old_parcels()
+        if diagnostics is not None and diagnostics.wants("matching"):
+            diagnostics.record("matching", "score_matrix", status="completed",
+                               explanation="Scores and one-to-one assignment from the replayed in-memory catalog.",
+                               parcels=len(observations), packages=len(self.parcels),
+                               threshold=self.config.match_threshold, scores=scores,
+                               selected={f"P{index}": {"package": package, "confidence": confidence,
+                                                       "reason": reason, "breakdown":
+                                                           self.parcels[int(package.split("-")[-1]) - 1]
+                                                           .sightings[-1].breakdown}
+                                         for index, (package, confidence, reason) in enumerate(results)})
         return results
 
     @staticmethod

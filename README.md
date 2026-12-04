@@ -14,6 +14,12 @@ Each module has its own README with setup instructions, commands and tests.
 Run a module's commands from inside its folder. New modules get their own
 top-level folder and a row in the table above.
 
+To inspect saved-frame pipeline steps without running or changing the catalog,
+use `python inspect_pipeline.py --input ..\data\zivid\raw\MyCapture.zdf --empty-conveyor ..\data\zivid\raw\MyEmptyBelt --workflow labels`
+from `zivid_detection`. The inspector writes a separate report under the ignored
+`data/zivid/inspection/`; see the module README for workflow selection and
+matching-replay details.
+
 ## Repository layout
 
 ```

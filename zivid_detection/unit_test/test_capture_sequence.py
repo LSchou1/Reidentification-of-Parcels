@@ -473,7 +473,7 @@ class CaptureSettingsTests(unittest.TestCase):
             color=zivid.Settings2D(acquisitions=[zivid.Settings2D.Acquisition()]),
         )
         settings.processing.filters.outlier.removal.threshold = 20.0
-        default_path = Path(__file__).resolve().parents[1] / "configs" / "Standstill-Defaults.yml"
+        default_path = Path(__file__).resolve().parents[1] / "configs" / "Fast-Optimized-Defaults.yml"
         for argv, expected_path in [
             ([], default_path),
             (["--settings", "custom.yml"], Path("custom.yml")),

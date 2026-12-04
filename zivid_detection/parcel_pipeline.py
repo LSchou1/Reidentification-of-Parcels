@@ -40,8 +40,8 @@ Arguments:
     --ip ADDRESS              Camera IPv4 address (default: 172.28.60.5); used for live capture.
     --count N                 Number of captures to analyse (default: 1); 0 captures until Ctrl+C.
     --interval SECONDS        Target delay between capture starts (default: 0, back-to-back).
-    --settings PATH           2D+3D capture settings YAML (default: configs/Standstill-Defaults.yml in
-                              this module). Supply --settings if unavailable, or use --auto-settings.
+    --settings PATH           2D+3D capture settings YAML     (default: configs/Fast-Optimized-Defaults.yml
+                                  in this module, the capture baseline), or use --auto-settings.
     --auto-settings           Let Capture Assistant choose capture settings instead of --settings.
 
 When --input is supplied, the camera capture options (--ip, --count, --interval, --settings and
@@ -178,17 +178,29 @@ class FrameAnalysis:
                 "image_bbox_px": _image_bbox(partial.contour, self.mapping)}
 
 
-def assign_labels(parcels: list[Parcel], labels: list[Label], mapping: PixelMapping, cloud_shape):
+def assign_labels(parcels: list[Parcel], labels: list[Label], mapping: PixelMapping, cloud_shape,
+                  diagnostics=None):
     """Give each label to the parcel it overlaps most (label masks are in 2D resolution, parcels in 3D)."""
     assigned = [[] for _ in parcels]
     unassigned = []
-    for label in labels:
+    for label_index, label in enumerate(labels):
         cloud_mask = mapping.mask_to_cloud(label.mask, cloud_shape)
         overlaps = [int(np.count_nonzero(cloud_mask & parcel.mask)) for parcel in parcels]
         if overlaps and max(overlaps) > 0:
-            assigned[int(np.argmax(overlaps))].append(label)
+            parcel_index = int(np.argmax(overlaps))
+            assigned[parcel_index].append(label)
+            assignment_status = "assigned"
         else:
             unassigned.append(label)
+            parcel_index = None
+            assignment_status = "unassigned"
+        if diagnostics is not None and diagnostics.wants("assembly"):
+            diagnostics.record("assembly", "label_overlap", image=cloud_mask,
+                               status=assignment_status,
+                               explanation=("Assigned to the parcel with maximum cloud-mask overlap."
+                                            if parcel_index is not None else
+                                            "No detected parcel overlaps this label mask."),
+                               label=label_index, overlap_pixels=overlaps, parcel=parcel_index)
     return assigned, unassigned
 
 
@@ -202,16 +214,18 @@ class FrameAnalyzer:
     def __init__(self, plane: ConveyorPlane, ignore_mask=None,
                  label_detector: LabelDetector | None = None, parcel_config: ParcelConfig | None = None,
                  color_correction: tuple | None = None, timings: StageTimings | None = None,
-                 detectors: DetectorOptions | None = None):
+                 detectors: DetectorOptions | None = None, diagnostics=None):
         self.plane = plane
         self.ignore_mask = ignore_mask
         self.detectors = detectors or DetectorOptions()
         self.label_detector = label_detector or LabelDetector(barcode_detector=self.detectors.barcode,
                                                               label_detector=self.detectors.label)
+        self.label_detector.diagnostics = diagnostics
         self.parcel_config = parcel_config or ParcelConfig()
         self.color_correction = color_correction
         self._color_warned = False
         self.timings = timings or StageTimings()
+        self.diagnostics = diagnostics
         self.yolo = YoloDetector(self.detectors.yolo) if self.detectors.uses_yolo else None
         self._provenance = None
         self.recorder = None  # report_figures.StepRecorder; the caller selects frames with recorder.begin()
@@ -220,17 +234,30 @@ class FrameAnalyzer:
     def _cloud_bgr(self, frame, point_cloud, xyz):
         cloud_bgr = cv2.cvtColor(point_cloud.copy_data("bgra_srgb"), cv2.COLOR_BGRA2BGR)
         if self.color_correction is None:
+            if self.diagnostics is not None and self.diagnostics.wants("color"):
+                self.diagnostics.record("color", "motion_correction", image=cloud_bgr, status="not applicable",
+                                        explanation="No moving-belt correction was configured.")
             return cloud_bgr, None
         from conveyor_color import corrected_cloud_bgr
 
         speed, camera_to_conveyor = self.color_correction
         try:
-            return corrected_cloud_bgr(frame, speed, camera_to_conveyor, cloud_bgr, xyz)
+            corrected, info = corrected_cloud_bgr(frame, speed, camera_to_conveyor, cloud_bgr, xyz)
+            if self.diagnostics is not None and self.diagnostics.wants("color"):
+                self.diagnostics.record("color", "motion_correction",
+                                        image=np.hstack([cloud_bgr, corrected]),
+                                        explanation="Raw cloud colours (left); corrected colours (right).",
+                                        **info)
+            return corrected, info
         except Exception as error:  # keep analysing with the raw colors rather than dropping the frame
             if not self._color_warned:
                 print(f"WARNING: color correction failed, using uncorrected colors: {error}", file=sys.stderr,
                       flush=True)
                 self._color_warned = True
+            if self.diagnostics is not None and self.diagnostics.wants("color"):
+                self.diagnostics.record("color", "motion_correction", image=cloud_bgr, status="fallback",
+                                        explanation=f"Correction failed; raw colours were retained: {error}",
+                                        speed_mm_s=float(speed), error=str(error))
             return cloud_bgr, {"applied": False, "speed_mm_s": float(speed), "error": str(error)}
 
     def release(self):
@@ -244,6 +271,20 @@ class FrameAnalyzer:
         config = kwargs.get("parcel_config") or ParcelConfig()
         analyzer = cls(plane=plane, ignore_mask=background_mask(xyz, plane, config), **kwargs)
         analyzer.empty_heights = plane.heights(xyz).astype(np.float32)
+        diagnostics = analyzer.diagnostics
+        if diagnostics is not None and diagnostics.wants("calibration"):
+            valid_heights = analyzer.empty_heights[np.isfinite(analyzer.empty_heights)]
+            residuals = np.abs(valid_heights)
+            diagnostics.record("calibration", "empty_belt_plane", image=analyzer.empty_heights,
+                               explanation="Empty-belt heights from the fitted conveyor plane.",
+                               centroid_xyz_mm=plane.centroid, normal_xyz=plane.normal,
+                               valid_points=int(valid_heights.size),
+                               within_4mm_fraction=float(np.mean(residuals <= 4.0)) if residuals.size else 0.0,
+                               median_absolute_residual_mm=float(np.median(residuals)) if residuals.size else None,
+                               p95_absolute_residual_mm=float(np.percentile(residuals, 95)) if residuals.size else None)
+            diagnostics.record("calibration", "guard_mask", image=analyzer.ignore_mask,
+                               explanation="Raised empty-belt regions, dilated and excluded from parcel masks.",
+                               background_margin_px=config.background_margin_px)
         return analyzer
 
     def analyze(self, frame) -> FrameAnalysis:
@@ -261,12 +302,24 @@ class FrameAnalyzer:
             color_lab = cv2.cvtColor(cloud_bgr, cv2.COLOR_BGR2LAB)
         ignore_mask = self.ignore_mask
         if ignore_mask is not None:
-            mismatch = empty_belt_mismatch(heights, ignore_mask.shape)
+            mismatch = empty_belt_mismatch(heights, ignore_mask.shape, diagnostics=self.diagnostics)
             if mismatch:
                 raise RuntimeError(f"The empty-belt capture does not match this camera placement ({mismatch}); "
                                    "record a new one with: python capture_sequence.py --count 1 --output-dir <folder>")
         bgr = frame_bgr(frame)  # rejects frames without a Zivid 2D image
         mapping = PixelMapping.from_shapes(bgr.shape, xyz.shape)
+        if self.diagnostics is not None and self.diagnostics.wants("calibration"):
+            self.diagnostics.record("calibration", "input_and_mapping", image=bgr,
+                                    explanation="Full-resolution input; point-cloud/image mapping recorded.",
+                                    image_shape=bgr.shape[:2], cloud_shape=xyz.shape[:2],
+                                    row_stride=mapping.row_stride, col_stride=mapping.col_stride,
+                                    row_offset=mapping.row_offset, col_offset=mapping.col_offset,
+                                    finite_point_fraction=float(finite.mean()))
+        if self.diagnostics is not None and self.diagnostics.wants("parcels"):
+            self.diagnostics.record("parcels", "height_map", image=heights,
+                                    explanation="Height above the calibrated conveyor plane in millimetres.",
+                                    min_height_mm=self.parcel_config.min_height_mm,
+                                    invalid_points=int(np.count_nonzero(~finite)))
         options, yolo_cfg = self.detectors, self.detectors.yolo
         detections = []
         if self.yolo is not None:
@@ -282,7 +335,7 @@ class FrameAnalyzer:
             partial = []
             parcels = extract_parcels(xyz, plane, cloud_bgr, self.parcel_config, ignore_mask,
                                      heights=heights.astype(np.float32), color_lab=color_lab, partial=partial,
-                                     regions=regions)
+                                     regions=regions, diagnostics=self.diagnostics)
 
         yolo_barcodes = () if options.barcode == "api" else select(
             detections, "barcode", yolo_cfg.guided_confidence if options.barcode == "yolo-guided"
@@ -293,11 +346,16 @@ class FrameAnalyzer:
                                                      heights=heights, finite=finite, timings=self.timings,
                                                      yolo_barcodes=yolo_barcodes, yolo_labels=yolo_labels)
         with self.timings.measure("label_assignment"):
-            assigned, unassigned = assign_labels(parcels, labels, mapping, xyz.shape)
+            assigned, unassigned = assign_labels(parcels, labels, mapping, xyz.shape,
+                                                 diagnostics=self.diagnostics)
         with self.timings.measure("material_color"):
             paper = _paper_mask(color_lab, _PAPER_MIN_L, _PAPER_MAX_AB)
-            for parcel, parcel_labels in zip(parcels, assigned):
-                material_color(parcel, parcel_labels, cloud_bgr, mapping, color_lab=color_lab, paper_mask=paper)
+            for index, (parcel, parcel_labels) in enumerate(zip(parcels, assigned)):
+                material_color(parcel, parcel_labels, cloud_bgr, mapping, color_lab=color_lab, paper_mask=paper,
+                               diagnostics=self.diagnostics, parcel_index=index)
+        if not parcels and self.diagnostics is not None and self.diagnostics.wants("assembly"):
+            self.diagnostics.record("assembly", "material_color", status="not applicable",
+                                    explanation="No whole parcels were available for material-colour estimation.")
 
         timestamp = frame_timestamp(frame)
         observations = [
@@ -306,9 +364,53 @@ class FrameAnalyzer:
                               _image_bbox(parcel.contour, mapping))
             for parcel, parcel_labels in zip(parcels, assigned)
         ]
+        if self.diagnostics is not None and self.diagnostics.wants("assembly"):
+            self.diagnostics.record(
+                "assembly", "label_pose_on_parcel",
+                status="completed" if any(observation.labels for observation in observations) else "no candidates",
+                explanation="Label centre offsets and angle in each assigned parcel's own frame.",
+                poses={f"P{index}": observation.label_poses
+                       for index, observation in enumerate(observations) if observation.labels})
         analysis = FrameAnalysis(observations, unassigned, timestamp, bgr, mapping,
                                  list(self.label_detector.candidates), color_info, partial, self._detector_record(),
                                  detections)
+        if self.diagnostics is not None:
+            from report_figures import _assignment, _segmentation
+
+            if self.diagnostics.wants("parcels"):
+                self.diagnostics.record(
+                    "parcels", "segmentation_and_filtering", image=_segmentation(
+                        self, analysis, {"heights": heights, "cloud_bgr": cloud_bgr, "regions": regions}),
+                    status="completed" if parcels or partial else "no candidates",
+                    explanation="Final whole/partial contours after height filtering, morphology, edge checks and "
+                                "minimum-area filtering.",
+                    whole_parcels=len(parcels), partial_parcels=len(partial),
+                    min_area_mm2=self.parcel_config.min_area_mm2,
+                    detector=options.parcel)
+            if self.diagnostics.wants("barcodes"):
+                from label_features import draw_candidates
+
+                self.diagnostics.record(
+                    "barcodes", "barcode_candidates", image=draw_candidates(bgr, analysis.barcode_candidates),
+                    status="completed" if analysis.barcode_candidates else "no candidates",
+                    explanation="Barcode results and candidate geometry returned by the selected detector.",
+                    candidates=analysis.barcode_candidates,
+                    detector=options.barcode)
+            if self.diagnostics.wants("labels"):
+                labels_found = [label for observation in observations for label in observation.labels] + unassigned
+                self.diagnostics.record(
+                    "labels", "label_regions", image=draw_labels(bgr, labels_found),
+                    status="completed" if labels_found else "no candidates",
+                    explanation="Final label regions after barcode-seeded/text-seeded detection and merging.",
+                    labels=[{"boundary": label.boundary, "area_px": label.area_px,
+                             "barcodes": [barcode.text for barcode in label.barcodes]} for label in labels_found],
+                    unassigned_labels=len(unassigned))
+            if self.diagnostics.wants("assembly"):
+                self.diagnostics.record(
+                    "assembly", "label_assignment", image=_assignment(analysis),
+                    status="completed" if labels else "no candidates",
+                    explanation="Labels are assigned by maximum overlap in point-cloud coordinates.",
+                    parcels=len(observations), labels=len(labels), unassigned_labels=len(unassigned))
         if recording:
             raw = None
             if color_info is not None and self.color_correction is not None:
@@ -640,7 +742,7 @@ def zdf_paths(inputs):
 
 
 def make_analyzer(empty_conveyor: Path, color_correction: tuple | None = None,
-                  detectors: DetectorOptions | None = None):
+                  detectors: DetectorOptions | None = None, diagnostics=None):
     """``color_correction`` is (speed mm/s, transform .yml path); needs a zivid.Application to load the .yml."""
     if color_correction is not None:
         from conveyor_color import load_transform
@@ -652,7 +754,7 @@ def make_analyzer(empty_conveyor: Path, color_correction: tuple | None = None,
 
     with zivid.Frame(empty_conveyor) as empty_frame:
         analyzer = FrameAnalyzer.from_empty_conveyor(empty_frame, color_correction=color_correction,
-                                                     detectors=detectors)
+                                                     detectors=detectors, diagnostics=diagnostics)
     print(f"Conveyor plane and background from {empty_conveyor}", flush=True)
     if detectors is not None and detectors.uses_yolo:
         print(f"Detectors: {detectors.describe()} (YOLO {Path(detectors.yolo.weights).name})", flush=True)
