@@ -225,7 +225,7 @@ def _refine_matrix(gray, box, config):
 class PixelMapping:
     """Maps point-cloud grid indices to 2D image pixels: image = cloud * stride + offset.
 
-    Needed because Standstill-Defaults.yml captures 3D with ``Pixel: by2x2`` and 2D with ``Pixel: all``.
+    Needed when 3D is sampled ``by2x2`` without upsampling while 2D uses ``Pixel: all`` (identity otherwise).
     For a live camera use ``PixelMapping.from_zivid(zivid.experimental.calibration.pixel_mapping(camera, settings))``.
     """
 
@@ -522,6 +522,7 @@ class LabelDetector:
         self.guided_padding = guided_padding  # YOLO barcode box enlargement (fraction) for yolo-guided
         self.candidates = []  # explanation of every barcode result of the last detect() call
         self.summary = {}  # barcode counts of the last detect() call (YOLO modes)
+        self.diagnostics = None
 
     def release(self):
         self.scanner.release()
@@ -584,6 +585,13 @@ class LabelDetector:
         paper_lab = cv2.cvtColor(cv2.medianBlur(cv2.morphologyEx(bgr, cv2.MORPH_CLOSE, kernel), 7), cv2.COLOR_BGR2LAB)
         ink = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel) > 35
         paper_lab = paper_lab.astype(np.float32)
+        diagnostics = getattr(self, "diagnostics", None)
+        if diagnostics is not None and diagnostics.wants("labels"):
+            diagnostics.record("labels", "print_suppression",
+                               image=cv2.cvtColor(np.clip(paper_lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR),
+                               explanation="Print-suppressed colour estimate used for label-paper comparisons.")
+            diagnostics.record("labels", "ink_mask", image=ink,
+                               explanation="Black-hat print mask used to exclude ink from paper estimates.")
         if self.label_detector == "yolo":
             labels = self._yolo_labels(gray, paper_lab, ink, barcodes, unconfirmed, yolo_labels)
         else:
@@ -791,6 +799,8 @@ class LabelDetector:
         u, v = quad[1] - quad[0], quad[3] - quad[0]
         length, height = float(np.linalg.norm(u)), float(np.linalg.norm(v))
         if length < 2 or height < 2:
+            self._trace_label_search(paper_lab, barcode, fallback, "fallback",
+                                     "Barcode geometry is too small to search for label edges.")
             return fallback
         u, v = u / length, v / height
         reach = int(max(cfg.label_search_factor * max(length, height), cfg.min_label_search_px))
@@ -813,6 +823,10 @@ class LabelDetector:
         for side, (strip, gap) in strips.items():
             distance = _first_step(strip, gap, cfg.edge_step_px, cfg.min_edge_contrast, weights)
             if distance is None:
+                self._trace_label_search(
+                    paper_lab, barcode, fallback, "fallback",
+                    f"No qualifying paper edge was found on the {side} side.",
+                    edge_distances=distances, failed_side=side, contrast_threshold=cfg.min_edge_contrast)
                 return fallback
             distances[side] = distance
 
@@ -824,14 +838,38 @@ class LabelDetector:
             (aligned[top:bottom].transpose(1, 0, 2), left, 1),
             (aligned[top:bottom].transpose(1, 0, 2), right, -1),
         )
+        supports = []
         for plane, edge, inward in edges:
             support = _edge_support(plane, edge, inward, cfg.edge_step_px, cfg.min_edge_contrast, weights)
+            supports.append(support)
             if support < cfg.min_edge_support:
+                self._trace_label_search(
+                    paper_lab, barcode, fallback, "fallback",
+                    "A measured edge did not have enough continuous colour contrast.",
+                    edge_distances=distances, edge_support=supports,
+                    min_edge_support=cfg.min_edge_support)
                 return fallback
 
         corners = [origin + x * u + y * v for x, y in ((left, top), (right, top), (right, bottom), (left, bottom))]
         label_quad = _ordered_quad(corners)
-        return Label(label_quad, "paper_region", _fill_quad(shape, label_quad), [barcode])
+        label = Label(label_quad, "paper_region", _fill_quad(shape, label_quad), [barcode])
+        self._trace_label_search(paper_lab, barcode, label, "completed",
+                                 "All four sides passed the edge-support check.",
+                                 edge_distances=distances, edge_support=supports,
+                                 min_edge_support=cfg.min_edge_support)
+        return label
+
+    def _trace_label_search(self, paper_lab, barcode, label, status, explanation, **details):
+        diagnostics = getattr(self, "diagnostics", None)
+        if diagnostics is None or not diagnostics.wants("labels"):
+            return
+        image = cv2.cvtColor(np.clip(paper_lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+        cv2.polylines(image, [np.round(barcode.corners_px).astype(np.int32)], True, (255, 0, 0), 2)
+        cv2.polylines(image, [np.round(label.corners_px).astype(np.int32)], True,
+                      (0, 200, 0) if status == "completed" else (0, 128, 255), 2)
+        diagnostics.record("labels", "barcode_seeded_edge_search", image=image, status=status,
+                           explanation=explanation, barcode_id=barcode.candidate_id,
+                           boundary=label.boundary, **details)
 
     def _grow_labels(self, shape, paper_lab, labels):
         """Give codes without straight label edges a grown paper region, then merge codes on the same label."""
@@ -840,12 +878,21 @@ class LabelDetector:
                 continue
             quad = self._grow_label(paper_lab, label.barcodes[0].corners_px)
             if quad is None:
+                self._trace_label_search(paper_lab, label.barcodes[0], label, "fallback",
+                                         "Paper growth did not produce an accepted compact label region.",
+                                         method="barcode_seeded_paper_growth")
                 continue
             mask = _fill_quad(shape, quad)
             if any(other.boundary == "paper_region" and (other.mask & mask).sum() > 0.3 * min(other.mask.sum(), mask.sum())
                    for other in labels):
+                self._trace_label_search(paper_lab, label.barcodes[0], label, "fallback",
+                                         "Grown region overlapped a previously accepted paper label.",
+                                         method="barcode_seeded_paper_growth")
                 continue
             label.corners_px, label.mask, label.boundary = quad, mask, "paper_region"
+            self._trace_label_search(paper_lab, label.barcodes[0], label, "completed",
+                                     "Paper growth passed region size, fill and overlap checks.",
+                                     method="barcode_seeded_paper_growth")
         merged = []
         for label in sorted(labels, key=lambda item: item.boundary != "paper_region"):
             owner = next((other for other in merged if other.boundary == "paper_region" and all(
@@ -890,6 +937,8 @@ class LabelDetector:
         cfg = self.config
         prepared = self._paper_growth_data(paper_lab, seed, offset, ink) if prepared is None else prepared
         if prepared is None:
+            self._trace_growth(None, "fallback", "Could not estimate a paper-colour seed.",
+                               tolerance=tolerance, offset=offset)
             return None
         distance, reference, x0, y0 = prepared
         y1, x1 = y0 + distance.shape[0], x0 + distance.shape[1]
@@ -900,25 +949,52 @@ class LabelDetector:
         votes = np.bincount(components[reference & (similar > 0)], minlength=count)
         votes[0] = 0
         if votes.max() < 0.3 * reference.sum():
+            self._trace_growth(distance, "rejected", "No connected colour region retained enough seed pixels.",
+                               tolerance=tolerance, seed_votes=int(votes.max()),
+                               required_votes=float(0.3 * reference.sum()), offset=offset)
             return None
         region = cv2.morphologyEx((components == votes.argmax()).astype(np.uint8), cv2.MORPH_CLOSE,
                                   np.ones((25, 25), np.uint8))
         ys, xs = np.nonzero(region)
         if xs.min() == 0 and x0 > 0 or ys.min() == 0 and y0 > 0 or xs.max() == region.shape[1] - 1 and \
                 x1 < paper_lab.shape[1] or ys.max() == region.shape[0] - 1 and y1 < paper_lab.shape[0]:
+            self._trace_growth(region, "rejected", "Grown paper region reached the search-window edge and may have leaked.",
+                               tolerance=tolerance, offset=offset)
             return None  # leaked into the parcel surface
         contour = max(cv2.findContours(region, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0], key=cv2.contourArea)
         rect = cv2.minAreaRect(contour.astype(np.float32))
         fill = cv2.contourArea(contour) / max(rect[1][0] * rect[1][1], 1.0)
         if fill < cfg.min_grown_fill or max(rect[1]) > cfg.max_grown_label_px or rect[1][0] * rect[1][1] < min_area_px:
+            self._trace_growth(region, "rejected", "Grown region failed shape or size limits.",
+                               tolerance=tolerance, fill=fill, minimum_fill=cfg.min_grown_fill,
+                               max_side_px=max(rect[1]), maximum_side_px=cfg.max_grown_label_px,
+                               area_px=rect[1][0] * rect[1][1], minimum_area_px=min_area_px, offset=offset)
             return None
-        return _ordered_quad(cv2.boxPoints(rect) + [x0, y0])
+        quad = _ordered_quad(cv2.boxPoints(rect) + [x0, y0])
+        self._trace_growth(region, "completed", "Grown paper region passed shape and size limits.",
+                           tolerance=tolerance, fill=fill, side_px=max(rect[1]),
+                           area_px=rect[1][0] * rect[1][1], offset=offset, corners_px=quad)
+        return quad
+
+    def _trace_growth(self, image, status, explanation, **details):
+        diagnostics = getattr(self, "diagnostics", None)
+        if diagnostics is not None and diagnostics.wants("labels"):
+            diagnostics.record("labels", "paper_growth", image=image, status=status,
+                               explanation=explanation, **details)
 
     def _find_text_labels(self, gray, paper_lab, ink, labels, surface=None):
         """Labels without barcodes: paper grown around blocks of printed text."""
         cfg = self.config
         blocks = cv2.morphologyEx(ink.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((cfg.text_block_px,) * 2, np.uint8))
         count, components, stats, _ = cv2.connectedComponentsWithStats(blocks)
+        diagnostics = getattr(self, "diagnostics", None)
+        if diagnostics is not None and diagnostics.wants("labels"):
+            diagnostics.record("labels", "text_blocks", image=blocks,
+                               explanation="Ink mask after joining nearby print into text-block candidates.",
+                               closing_kernel_px=cfg.text_block_px,
+                               minimum_block_area_px=cfg.min_text_block_px,
+                               candidate_blocks=int(np.count_nonzero(stats[1:, cv2.CC_STAT_AREA]
+                                                                    >= cfg.min_text_block_px)))
         weights = np.array([1.0, cfg.chroma_weight, cfg.chroma_weight], np.float32)
         ring_outer = np.ones((41, 41), np.uint8)
         ring_inner = np.ones((15, 15), np.uint8)
@@ -928,35 +1004,83 @@ class LabelDetector:
                 continue
             x, y, w, h = stats[index, :4]
             if any(label.mask[y + h // 2, x + w // 2] for label in labels + found):
+                self._trace_text_candidate(gray, (x, y, w, h), "rejected",
+                                           "Text-block centre is already inside an accepted label.",
+                                           candidate=index)
                 continue
             seed = components[y:y + h, x:x + w] == index
             prepared = self._paper_growth_data(paper_lab, seed, (x, y), ink)
             if prepared is None:
+                self._trace_text_candidate(gray, (x, y, w, h), "rejected",
+                                           "No non-ink paper-colour pixels were available for the seed.",
+                                           candidate=index)
                 continue
             for tolerance in cfg.text_grow_tolerances:
                 quad = self._grow_paper(paper_lab, seed, (x, y), min_area_px=0, ink=ink, tolerance=tolerance,
                                         prepared=prepared)
-                if quad is None or min(_quad_sides(quad)) < cfg.min_text_label_side_px:
+                if quad is None:
+                    self._trace_text_candidate(gray, (x, y, w, h), "rejected",
+                                               "Paper growth failed at this colour tolerance.",
+                                               candidate=index, tolerance=tolerance)
+                    continue
+                sides = _quad_sides(quad)
+                if min(sides) < cfg.min_text_label_side_px:
+                    self._trace_text_candidate(gray, (x, y, w, h), "rejected",
+                                               "Grown region is below the minimum label short side.",
+                                               candidate=index, tolerance=tolerance,
+                                               short_side_px=min(sides), minimum_side_px=cfg.min_text_label_side_px,
+                                               corners_px=quad)
                     continue
                 mask = _fill_quad(gray.shape, quad)
-                if not cfg.text_label_ink[0] <= ink[mask].mean() <= cfg.text_label_ink[1]:
+                ink_ratio = float(ink[mask].mean())
+                if not cfg.text_label_ink[0] <= ink_ratio <= cfg.text_label_ink[1]:
+                    self._trace_text_candidate(gray, (x, y, w, h), "rejected",
+                                               "Ink fraction is outside the configured label range.",
+                                               candidate=index, tolerance=tolerance, ink_ratio=ink_ratio,
+                                               allowed_ink_ratio=cfg.text_label_ink, corners_px=quad)
                     continue
                 overlapping = [other for other in labels + found
                                if (other.mask & mask).sum() > 0.3 * min(other.mask.sum(), mask.sum())]
                 if any(not all(_point_in_quad(code.center_px, quad) for code in other.barcodes)
                        or (other.boundary == "paper_region" and other.area_px > mask.sum())
                        for other in overlapping):
+                    self._trace_text_candidate(gray, (x, y, w, h), "rejected",
+                                               "Candidate conflicts with an already accepted label.",
+                                               candidate=index, tolerance=tolerance,
+                                               overlapping_labels=len(overlapping), corners_px=quad)
                     break
                 mask_u8 = mask.astype(np.uint8)
                 ring = (cv2.dilate(mask_u8, ring_outer) > 0) & ~(cv2.dilate(mask_u8, ring_inner) > 0)
                 paper = np.median(paper_lab[mask & ~ink], axis=0)
                 if paper[0] < cfg.min_paper_lightness:
+                    self._trace_text_candidate(gray, (x, y, w, h), "rejected",
+                                               "Median paper lightness is below the configured minimum.",
+                                               candidate=index, tolerance=tolerance,
+                                               paper_lightness=float(paper[0]),
+                                               minimum_lightness=cfg.min_paper_lightness, corners_px=quad)
                     break
                 contrast = np.median(np.sqrt((((paper_lab[ring] - paper) * weights) ** 2).sum(axis=1)))
                 if contrast < max(cfg.min_label_contrast, tolerance):
+                    self._trace_text_candidate(gray, (x, y, w, h), "rejected",
+                                               "Paper-to-surroundings contrast is too low.",
+                                               candidate=index, tolerance=tolerance, contrast=float(contrast),
+                                               required_contrast=max(cfg.min_label_contrast, tolerance),
+                                               corners_px=quad)
                     continue
                 if surface is not None and (surface[mask].mean() < 0.9 or surface[ring].mean() < cfg.min_surface_around):
+                    self._trace_text_candidate(gray, (x, y, w, h), "rejected",
+                                               "3D surface support does not meet the label-on-parcel limits.",
+                                               candidate=index, tolerance=tolerance,
+                                               label_surface_fraction=float(surface[mask].mean()),
+                                               surrounding_surface_fraction=float(surface[ring].mean()),
+                                               minimum_surrounding_fraction=cfg.min_surface_around,
+                                               corners_px=quad)
                     continue  # a whole parcel (belt around it) rather than a label on a parcel
+                self._trace_text_candidate(gray, (x, y, w, h), "completed",
+                                           "Candidate passed label appearance and surface checks.",
+                                           candidate=index, tolerance=tolerance, ink_ratio=ink_ratio,
+                                           paper_lightness=float(paper[0]), contrast=float(contrast),
+                                           corners_px=quad)
                 if overlapping:
                     # A paper region can enclose an already found code or a partial label boundary.
                     # Promote/merge those labels instead of discarding the full paper outline as a duplicate.
@@ -974,6 +1098,20 @@ class LabelDetector:
             self._describe(gray, paper_lab, ink, label)
         return found
 
+    def _trace_text_candidate(self, gray, rect, status, explanation, **details):
+        diagnostics = getattr(self, "diagnostics", None)
+        if diagnostics is None or not diagnostics.wants("labels"):
+            return
+        image = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        x, y, width, height = rect
+        cv2.rectangle(image, (x, y), (x + width, y + height), (255, 0, 0), 2)
+        corners = details.get("corners_px")
+        if corners is not None:
+            cv2.polylines(image, [np.round(corners).astype(np.int32)], True,
+                          (0, 200, 0) if status == "completed" else (0, 128, 255), 2)
+        diagnostics.record("labels", "text_label_candidate", image=image, status=status,
+                           explanation=explanation, seed_bbox_px=[x, y, width, height], **details)
+
     def _describe(self, gray, paper_lab, ink, label):
         measure_label_color(label, paper_lab, ink)
         measure_label_print(label, gray, ink)
@@ -985,6 +1123,11 @@ class LabelDetector:
         valid = cloud_mask & (np.all(np.isfinite(xyz), axis=2) if finite is None else finite)
         points = xyz[valid].astype(np.float64)
         if len(points) < 12:
+            diagnostics = getattr(self, "diagnostics", None)
+            if diagnostics is not None and diagnostics.wants("labels"):
+                diagnostics.record("labels", "label_3d_measurement", image=label.mask, status="fallback",
+                                    explanation="Fewer than 12 valid mapped 3D points; metric features unavailable.",
+                                    valid_points=len(points))
             return
         rows, cols = np.nonzero(valid)
         pixels = np.column_stack([cols * mapping.col_stride + mapping.col_offset,
@@ -995,8 +1138,13 @@ class LabelDetector:
         if normal @ (-centroid) < 0:
             normal = -normal
         plane_uv = (points - centroid) @ axes.T
-        homography, _ = cv2.findHomography(pixels, plane_uv, cv2.RANSAC, 3.0)
+        homography, inliers = cv2.findHomography(pixels, plane_uv, cv2.RANSAC, 3.0)
         if homography is None:
+            diagnostics = getattr(self, "diagnostics", None)
+            if diagnostics is not None and diagnostics.wants("labels"):
+                diagnostics.record("labels", "label_3d_measurement", image=label.mask, status="fallback",
+                                    explanation="RANSAC could not fit the image-to-label-plane homography.",
+                                    mapped_points=len(points), ransac_threshold_px=3.0)
             return
 
         def to_label_plane(quad):
@@ -1018,6 +1166,16 @@ class LabelDetector:
         if plane is not None:
             measure_label_height_and_tilt(label, center_xyz, normal, plane)
             measure_label_orientation(label, corners_uv, to_xyz, plane)
+        diagnostics = getattr(self, "diagnostics", None)
+        if diagnostics is not None and diagnostics.wants("labels"):
+            diagnostics.record("labels", "label_3d_measurement", image=label.mask,
+                               explanation="Mapped label points, fitted plane and RANSAC image-to-plane homography.",
+                               mapped_points=len(points),
+                               homography_inliers=0 if inliers is None else int(inliers.sum()),
+                               label_length_mm=label.length_mm, label_width_mm=label.width_mm,
+                               center_xyz_mm=label.center_xyz_mm,
+                               height_above_conveyor_mm=label.height_above_conveyor_mm,
+                               tilt_deg=label.tilt_deg, orientation_deg=label.orientation_deg)
 
 
 # --------------------------------------------------------------------------------------- helpers

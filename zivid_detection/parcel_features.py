@@ -11,7 +11,7 @@ Fixed version of the "simple features" draft:
     bottom field-of-view edge (parcels entering/leaving along the belt) are not parcels; they can be returned
     as ``PartialParcel``. Touching only the left/right view edge does not make a parcel partial.
 
-All masks/contours here are in point-cloud resolution (half of the 2D image with Standstill-Defaults.yml).
+All masks/contours here are in point-cloud resolution (see ``PixelMapping`` for the mapping to 2D pixels).
 """
 
 from __future__ import annotations
@@ -176,7 +176,8 @@ def clipped_sides(contour, edge_mask, margin_px, profiles):
     return sides or [("top", "bottom", "left", "right")[int(counts.argmax())]]
 
 
-def get_parcel_contours(height_map, config: ParcelConfig | None = None, ignore_mask=None, partial=None):
+def get_parcel_contours(height_map, config: ParcelConfig | None = None, ignore_mask=None, partial=None,
+                        diagnostics=None):
     """Outer contours of everything higher than ``min_height_mm`` above the belt (point-cloud pixels).
 
     ``height_map`` is a float array in mm (NaN = no data). Contours smaller than ``min_area_mm2`` are
@@ -186,17 +187,51 @@ def get_parcel_contours(height_map, config: ParcelConfig | None = None, ignore_m
     """
     config = config or ParcelConfig()
     binary = (np.nan_to_num(height_map, nan=0.0) > config.min_height_mm).astype(np.uint8) * 255
+    if diagnostics is not None and diagnostics.wants("parcels"):
+        diagnostics.record("parcels", "height_threshold", image=binary,
+                           explanation="Raw height threshold before guard removal and morphology.",
+                           min_height_mm=config.min_height_mm)
     if ignore_mask is not None:
         binary[ignore_mask] = 0
+        if diagnostics is not None and diagnostics.wants("parcels"):
+            diagnostics.record("parcels", "guard_removal", image=binary,
+                               explanation="Threshold mask after removing the empty-belt guard mask.")
     binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((config.open_px, config.open_px), np.uint8))
+    if diagnostics is not None and diagnostics.wants("parcels"):
+        diagnostics.record("parcels", "morphological_opening", image=binary,
+                           explanation="Opening removes isolated foreground noise.", kernel_px=config.open_px)
     binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((config.close_px, config.close_px), np.uint8))
+    if diagnostics is not None and diagnostics.wants("parcels"):
+        diagnostics.record("parcels", "morphological_closing", image=binary,
+                           explanation="Closing fills small holes and gaps.", kernel_px=config.close_px)
     contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if diagnostics is not None and diagnostics.wants("parcels"):
+        contours_image = cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
+        cv2.drawContours(contours_image, contours, -1, (0, 0, 255), 2)
+        diagnostics.record("parcels", "candidate_contours", image=contours_image,
+                           status="completed" if contours else "no candidates",
+                           explanation="External contours detected after morphology.", candidate_count=len(contours))
     if not config.ignore_border_touching:
         return list(contours)
     edge, profiles = _field_of_view(height_map, config) if contours else (None, None)
+    if diagnostics is not None and diagnostics.wants("parcels"):
+        diagnostics.record("parcels", "field_of_view_edge", image=edge,
+                           status="completed" if contours else "not applicable",
+                           explanation=("Field-of-view edge band and smoothed row/column limits."
+                                        if contours else "No contours; edge classification was not needed."),
+                           margin_px=config.fov_margin_px,
+                           profiles=None if profiles is None else profiles)
     result = []
-    for contour in contours:
+    for index, contour in enumerate(contours):
         sides = clipped_sides(contour, edge, config.fov_margin_px, profiles)
+        if diagnostics is not None and diagnostics.wants("parcels"):
+            image = cv2.cvtColor(edge.astype(np.uint8) * 255, cv2.COLOR_GRAY2BGR)
+            cv2.drawContours(image, [contour], -1, (0, 255, 0), 2)
+            diagnostics.record("parcels", "field_edge_classification", image=image,
+                               status="partial" if set(sides) & set(config.partial_sides) else "whole",
+                               explanation="Candidate compared with the measured field-of-view edge.",
+                               candidate=index, clipped_sides=sides, partial_sides=config.partial_sides,
+                               fov_margin_px=config.fov_margin_px)
         if not set(sides) & set(config.partial_sides):
             result.append(contour)
         elif partial is not None:
@@ -204,7 +239,8 @@ def get_parcel_contours(height_map, config: ParcelConfig | None = None, ignore_m
     return result
 
 
-def get_region_contours(height_map, regions, config: ParcelConfig | None = None, ignore_mask=None, partial=None):
+def get_region_contours(height_map, regions, config: ParcelConfig | None = None, ignore_mask=None, partial=None,
+                        diagnostics=None):
     """Like ``get_parcel_contours``, but one parcel per region (e.g. a YOLO parcel box) instead of per blob.
 
     ``regions`` are bool masks in point-cloud resolution, most confident first. Each keeps only the cleaned
@@ -218,11 +254,16 @@ def get_region_contours(height_map, regions, config: ParcelConfig | None = None,
     taken = np.zeros(high.shape, bool)
     edge, profiles = _field_of_view(height_map, config) if len(regions) else (None, None)
     result = []
-    for region in regions:
+    for index, region in enumerate(regions):
         binary = (high & region & ~taken).astype(np.uint8) * 255
         binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((config.open_px, config.open_px), np.uint8))
         binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((config.close_px, config.close_px), np.uint8))
         contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        if diagnostics is not None and diagnostics.wants("parcels"):
+            diagnostics.record("parcels", "yolo_region_segmentation", image=binary,
+                               status="completed" if contours else "no candidates",
+                               explanation="Height mask restricted to this selected YOLO parcel region.",
+                               region=index, candidate_contours=len(contours))
         if not contours:
             continue
         contour = max(contours, key=cv2.contourArea)
@@ -251,17 +292,29 @@ def background_mask(empty_xyz, plane, config: ParcelConfig | None = None):
     return cv2.dilate(high, np.ones((size, size), np.uint8)).astype(bool)
 
 
-def empty_belt_mismatch(heights, empty_shape, below_mm=15.0, max_below_fraction=0.05):
+def empty_belt_mismatch(heights, empty_shape, below_mm=15.0, max_below_fraction=0.05, diagnostics=None):
     """Why the empty-belt capture does not fit this frame's camera placement, or None if it fits.
 
     Nothing can be below the belt, so many points far below the empty-belt plane mean the camera moved (or the
     capture is from another setup). Matching captures have < 0.5 % of points 15 mm below; a mismatch > 10 %.
     """
     if tuple(empty_shape) != tuple(heights.shape):
-        return f"point cloud is {heights.shape[1]}x{heights.shape[0]}, the empty belt {empty_shape[1]}x{empty_shape[0]}"
+        reason = f"point cloud is {heights.shape[1]}x{heights.shape[0]}, the empty belt " \
+            f"{empty_shape[1]}x{empty_shape[0]}"
+        if diagnostics is not None and diagnostics.wants("calibration"):
+            diagnostics.record("calibration", "placement_check", status="failed", explanation=reason,
+                               frame_cloud_shape=heights.shape, empty_cloud_shape=empty_shape)
+        return reason
     valid = heights[np.isfinite(heights)]
     below = float(np.mean(valid < -below_mm)) if valid.size else 0.0
-    if below > max_below_fraction:
+    mismatch = below > max_below_fraction
+    if diagnostics is not None and diagnostics.wants("calibration"):
+        diagnostics.record("calibration", "placement_check", status="failed" if mismatch else "passed",
+                           explanation=(f"{below:.1%} of valid points are below -{below_mm:g} mm; "
+                                        f"maximum allowed is {max_below_fraction:.1%}."),
+                           below_fraction=below, below_threshold_mm=below_mm,
+                           maximum_fraction=max_below_fraction, valid_points=int(valid.size))
+    if mismatch:
         return f"{below:.0%} of the points are more than {below_mm:g} mm below the empty-belt plane"
     return None
 
@@ -279,10 +332,14 @@ def _top_view(points_plane, cell_mm, close_px=3):
 
 
 def measure_parcel(parcel: Parcel, xyz, heights, plane, color_img=None, config: ParcelConfig | None = None,
-                   color_lab=None, color_hsv=None):
+                   color_lab=None, color_hsv=None, diagnostics=None, parcel_index=None):
     config = config or ParcelConfig()
     inside = parcel.mask & np.isfinite(heights) & (heights > config.min_height_mm)
     if inside.sum() < 10:
+        if diagnostics is not None and diagnostics.wants("parcels"):
+            diagnostics.record("parcels", "measurement", status="fallback",
+                               explanation="Fewer than 10 valid above-threshold 3D points; measurements unavailable.",
+                               candidate=parcel_index, valid_points=int(inside.sum()))
         return
     parcel_heights = heights[inside]
     measure_parcel_height(parcel, parcel_heights)
@@ -302,6 +359,16 @@ def measure_parcel(parcel: Parcel, xyz, heights, plane, color_img=None, config: 
     measure_parcel_dimensions(parcel, rect, cell)
     measure_parcel_orientation(parcel, rect)
     measure_footprint_center(parcel, origin, rect, cell)
+    if diagnostics is not None and diagnostics.wants("parcels"):
+        footprint_image = cv2.cvtColor(footprint.astype(np.uint8) * 255, cv2.COLOR_GRAY2BGR)
+        cv2.drawContours(footprint_image, [outline], -1, (0, 255, 0), 1)
+        cv2.polylines(footprint_image, [np.round(cv2.boxPoints(rect)).astype(np.int32)], True, (0, 0, 255), 1)
+        diagnostics.record("parcels", "measurement_footprint", image=footprint_image,
+                           explanation="Actual parcel footprint grid used for area, dimensions and volume.",
+                           candidate=parcel_index, cell_mm=cell, origin_plane_mm=origin,
+                           length_mm=parcel.length_mm, width_mm=parcel.width_mm,
+                           height_99th_mm=parcel.max_height_mm, mean_height_mm=parcel.mean_height_mm,
+                           volume_cm3=parcel.volume_cm3, highest_point_px=parcel.highest_point_px)
 
     measure_parcel_volume(parcel, footprint, cell_heights, parcel_heights, cell)
 
@@ -336,7 +403,7 @@ class PartialParcel:
 
 
 def extract_parcels(xyz, plane, color_img=None, config: ParcelConfig | None = None, ignore_mask=None,
-                    heights=None, color_lab=None, partial=None, regions=None):
+                    heights=None, color_lab=None, partial=None, regions=None, diagnostics=None):
     """Find and measure parcels; optional frame-wide ``heights``/``color_lab`` avoid repeated conversions.
 
     ``color_img`` must be BGR aligned with the point cloud; supplied LAB must be its OpenCV 8-bit conversion.
@@ -352,20 +419,39 @@ def extract_parcels(xyz, plane, color_img=None, config: ParcelConfig | None = No
     color_hsv = None if color_img is None else cv2.cvtColor(color_img, cv2.COLOR_BGR2HSV)
     parcels = []
     clipped = [] if partial is not None else None
-    contours = (get_parcel_contours(heights, config, ignore_mask, clipped) if regions is None
-                else get_region_contours(heights, regions, config, ignore_mask, clipped))
-    for contour in contours:
+    contours = (get_parcel_contours(heights, config, ignore_mask, clipped, diagnostics) if regions is None
+                else get_region_contours(heights, regions, config, ignore_mask, clipped, diagnostics))
+    for index, contour in enumerate(contours):
         mask = np.zeros(heights.shape, np.uint8)
         cv2.drawContours(mask, [contour], -1, 1, -1)
         parcel = Parcel(contour, mask.astype(bool), get_parcel_area(contour), get_parcel_circumference(contour))
-        measure_parcel(parcel, xyz, heights, plane, color_img, config, color_lab, color_hsv)
+        measure_parcel(parcel, xyz, heights, plane, color_img, config, color_lab, color_hsv, diagnostics, index)
         if parcel.area_mm2 is not None and parcel.area_mm2 >= config.min_area_mm2:
             parcels.append(parcel)
+            accepted = True
+        else:
+            accepted = False
+        if diagnostics is not None and diagnostics.wants("parcels"):
+            diagnostics.record("parcels", "minimum_area_filter", image=mask,
+                               status="accepted" if accepted else "rejected",
+                               explanation="Parcel kept only when measured footprint meets the minimum area.",
+                               candidate=index, area_mm2=parcel.area_mm2, min_area_mm2=config.min_area_mm2)
     parcels.sort(key=lambda p: (p.center_px[1], p.center_px[0]))
     if partial is not None:
         for contour, sides in clipped:
             area = _visible_area_mm2(contour, xyz, plane)
-            if area is not None and area >= config.min_area_mm2:
+            accepted = area is not None and area >= config.min_area_mm2
+            if accepted:
                 partial.append(PartialParcel(contour, sides, area))
+            if diagnostics is not None and diagnostics.wants("parcels"):
+                image = np.zeros(heights.shape, np.uint8)
+                cv2.drawContours(image, [contour], -1, 255, 2)
+                diagnostics.record("parcels", "partial_parcel", image=image,
+                                   status="partial" if accepted else "rejected",
+                                   explanation=("Candidate was cut by a configured travel-direction view edge."
+                                                if accepted else
+                                                "Partial candidate failed the minimum visible-area filter."),
+                                   clipped_sides=sides, visible_area_mm2=area,
+                                   min_area_mm2=config.min_area_mm2)
         partial.sort(key=lambda p: (p.center_px[1], p.center_px[0]))
     return parcels

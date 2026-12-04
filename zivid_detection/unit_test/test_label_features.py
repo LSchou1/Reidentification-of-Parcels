@@ -17,6 +17,7 @@ from label_features import (
     hash_distance,
     label_similarity,
 )
+from pipeline_diagnostics import DiagnosticTrace
 from yolo_detector import YoloDetection
 
 PIXEL_PITCH_MM = 0.5
@@ -142,6 +143,23 @@ class SyntheticLabelTests(unittest.TestCase):
         for a, b in zip(plain, shared):
             np.testing.assert_array_equal(a.mask, b.mask)
             np.testing.assert_array_equal(a.corners_px, b.corners_px)
+
+    def test_label_trace_preserves_results_and_explains_edge_search(self):
+        image, xyz = synthetic_scene()
+        expected = self.detect(image, xyz, [code_observation()])
+        trace = DiagnosticTrace(["labels"])
+        detector = LabelDetector()
+        detector.diagnostics = trace
+
+        actual = self.detect(image, xyz, [code_observation()], detector)
+
+        self.assertEqual([label.to_dict() for label in actual], [label.to_dict() for label in expected])
+        stages = {event["stage"] for event in trace.events}
+        self.assertTrue({"print_suppression", "ink_mask", "barcode_seeded_edge_search",
+                         "label_3d_measurement"}.issubset(stages))
+        edge = next(event for event in trace.events if event["stage"] == "barcode_seeded_edge_search")
+        self.assertEqual(edge["status"], "completed")
+        self.assertEqual(set(edge["details"]["edge_distances"]), {"after_v", "before_v", "after_u", "before_u"})
 
     def test_prepared_paper_growth_preserves_each_tolerance_result(self):
         image, _ = synthetic_scene()

@@ -138,9 +138,9 @@ def build_parser(description=__doc__, default_count=10):
     settings_group = parser.add_mutually_exclusive_group()
     settings_group.add_argument(
         "--settings", type=Path,
-        default=Path(__file__).resolve().parent / "configs" / "Standstill-Defaults.yml",
+        default=Path(__file__).resolve().parent / "configs" / "Fast-Optimized-Defaults.yml",
         help="2D, 3D, or combined settings YAML; mode is detected automatically "
-             "(default: configs/Standstill-Defaults.yml; supply --settings if unavailable)",
+             "(default: configs/Fast-Optimized-Defaults.yml, the capture baseline)",
     )
     settings_group.add_argument(
         "--auto-settings", dest="settings", action="store_const", const=None,
