@@ -254,7 +254,7 @@ or the offline pipeline's `--speed`/`--conveyor-transform` options (section 4).
 
 The old continuous runner's `--empty-conveyor`, `--workers`, `--queue-size`, `--save-frames`/`--no-save-frames`,
 `--speed` and `--conveyor-transform` options are removed. Live features, catalogs and annotated images are no longer
-produced. Other capture entry points still default to the missing `configs/Standstill-Defaults.yml`; pass their settings explicitly.
+produced. Other capture entry points default to `configs/Fast-Optimized-Defaults.yml`, the baseline for all captures.
 Their default capture output is now `../data/zivid/raw/Test-Captures1`.
 The catalog's non-manifest default output is `../data/zivid/results/Results-Catalog`.
 
@@ -289,9 +289,8 @@ and a manual results worksheet. Captures and completed worksheets stay in ignore
 ..\.venv\Scripts\python.exe -m pytest unit_test -q
 ```
 
-Known failures: tests that need `configs/Standstill-Defaults.yml` or a real baseline capture in
-`../data/zivid/fixtures/Standstill-Capture-Baseline` fail when those files are absent, and two
-camera-experiment tests still expect a 0.5 s capture interval while the scripts use 0.2 s.
+Known failures: the end-to-end test needs a real baseline capture in
+`../data/zivid/fixtures/Standstill-Capture-Baseline` and fails when it is absent.
 
 README command checks do not require private captures to exist in a fresh clone;
 maintained configuration paths must exist. Actual analysis requires the separately

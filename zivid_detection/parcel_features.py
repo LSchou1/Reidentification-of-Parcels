@@ -11,7 +11,7 @@ Fixed version of the "simple features" draft:
     bottom field-of-view edge (parcels entering/leaving along the belt) are not parcels; they can be returned
     as ``PartialParcel``. Touching only the left/right view edge does not make a parcel partial.
 
-All masks/contours here are in point-cloud resolution (half of the 2D image with Standstill-Defaults.yml).
+All masks/contours here are in point-cloud resolution (see ``PixelMapping`` for the mapping to 2D pixels).
 """
 
 from __future__ import annotations

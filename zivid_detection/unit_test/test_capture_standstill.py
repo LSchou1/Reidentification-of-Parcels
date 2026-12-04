@@ -58,7 +58,7 @@ class CaptureStandstillTests(unittest.TestCase):
         self.assertEqual(sorted(cases[1:-1]), [path.stem for path in sorted(capture_standstill.SETTINGS_DIR.glob("0[1-6]*.yml"))])
         for case, (_, _, args) in zip(cases, saves):
             self.assertEqual(args.output_dir, self.root / case / condition)
-            self.assertEqual((args.count, args.interval, args.save_workers), (count, 0.5, 4))
+            self.assertEqual((args.count, args.interval, args.save_workers), (count, 0.2, 4))
         self.assertEqual(saves[0][1].color.acquisitions[0].exposure_time,
                          saves[-1][1].color.acquisitions[0].exposure_time)
 

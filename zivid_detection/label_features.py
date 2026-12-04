@@ -225,7 +225,7 @@ def _refine_matrix(gray, box, config):
 class PixelMapping:
     """Maps point-cloud grid indices to 2D image pixels: image = cloud * stride + offset.
 
-    Needed because Standstill-Defaults.yml captures 3D with ``Pixel: by2x2`` and 2D with ``Pixel: all``.
+    Needed when 3D is sampled ``by2x2`` without upsampling while 2D uses ``Pixel: all`` (identity otherwise).
     For a live camera use ``PixelMapping.from_zivid(zivid.experimental.calibration.pixel_mapping(camera, settings))``.
     """
 

@@ -40,8 +40,8 @@ Arguments:
     --ip ADDRESS              Camera IPv4 address (default: 172.28.60.5); used for live capture.
     --count N                 Number of captures to analyse (default: 1); 0 captures until Ctrl+C.
     --interval SECONDS        Target delay between capture starts (default: 0, back-to-back).
-    --settings PATH           2D+3D capture settings YAML (default: configs/Standstill-Defaults.yml in
-                              this module). Supply --settings if unavailable, or use --auto-settings.
+    --settings PATH           2D+3D capture settings YAML     (default: configs/Fast-Optimized-Defaults.yml
+                                  in this module, the capture baseline), or use --auto-settings.
     --auto-settings           Let Capture Assistant choose capture settings instead of --settings.
 
 When --input is supplied, the camera capture options (--ip, --count, --interval, --settings and
