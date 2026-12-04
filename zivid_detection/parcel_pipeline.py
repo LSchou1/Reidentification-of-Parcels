@@ -78,28 +78,18 @@ from time import perf_counter
 import cv2
 import numpy as np
 
+import _feature_path
+from features.decoded_barcode import parcel_barcode_values
+from features.label_placement_3d import label_pose_on_parcel
+from features.parcel_color import _PAPER_MAX_AB, _PAPER_MIN_L, _paper_mask, material_color
+from features.parcel_position import _image_bbox
+from features.timestamp import frame_timestamp
 from capture_sequence import build_parser, run, validate_arguments
 from label_features import (ConveyorPlane, Label, LabelDetector, PixelMapping, _fill_quad, draw_candidates,
                             draw_labels, frame_bgr)
 from parcel_features import (Parcel, ParcelConfig, background_mask, empty_belt_mismatch, extract_parcels,
                              median_lab)
 from yolo_detector import DetectorOptions, YoloDetector, add_detector_arguments, detector_options, select
-
-
-_PAPER_MIN_L = 204
-_PAPER_MAX_AB = 12
-
-
-def _image_bbox(contour, mapping):
-    scale = np.array([mapping.col_stride, mapping.row_stride, mapping.col_stride, mapping.row_stride])
-    offset = np.array([mapping.col_offset, mapping.row_offset, 0, 0])
-    return np.round(np.array(cv2.boundingRect(contour)) * scale + offset).astype(int).tolist()
-
-
-def _paper_mask(color_lab, min_l, max_ab):
-    return ((color_lab[..., 0] >= min_l)
-            & (np.abs(color_lab[..., 1].astype(np.int16) - 128) <= max_ab)
-            & (np.abs(color_lab[..., 2].astype(np.int16) - 128) <= max_ab))
 
 
 class StageTimings:
@@ -144,7 +134,7 @@ class ParcelObservation:
 
     @property
     def barcodes(self):
-        return sorted({text for label in self.labels for text in label.texts})
+        return parcel_barcode_values(self.labels)
 
     def to_dict(self):
         poses = self.label_poses or [None] * len(self.labels)
@@ -200,50 +190,6 @@ def assign_labels(parcels: list[Parcel], labels: list[Label], mapping: PixelMapp
         else:
             unassigned.append(label)
     return assigned, unassigned
-
-
-def label_pose_on_parcel(label: Label, parcel: Parcel, plane: ConveyorPlane):
-    """Label centre and long-axis angle in the parcel's frame (x = parcel long axis), in mm/degrees.
-
-    Independent of where the parcel lies and how it is turned on the belt, except that the parcel's long
-    axis has no direction: a parcel turned by 180 deg gives the negated offsets (the matcher tries both).
-    """
-    if label.center_xyz_mm is None or parcel.center_plane_mm is None or parcel.orientation_deg is None:
-        return None
-    offset = plane.to_plane_coords(label.center_xyz_mm)[:2] - np.asarray(parcel.center_plane_mm)
-    theta = np.radians(parcel.orientation_deg)
-    along, across = np.array([np.cos(theta), np.sin(theta)]), np.array([-np.sin(theta), np.cos(theta)])
-    angle = None
-    if label.orientation_deg is not None:
-        angle = round((label.orientation_deg - parcel.orientation_deg + 90.0) % 180.0 - 90.0, 1)
-    return {"offset_along_mm": round(float(offset @ along), 1), "offset_across_mm": round(float(offset @ across), 1),
-            "angle_deg": angle}
-
-
-def material_color(parcel: Parcel, labels: list[Label], cloud_bgr, mapping: PixelMapping, min_fraction=0.25,
-                   paper_min_l=_PAPER_MIN_L, paper_max_ab=_PAPER_MAX_AB, color_lab=None, paper_mask=None):
-    """Set ``parcel.color_lab`` to the colour of the parcel material, without its labels.
-
-    White labels pull the median colour of a box towards white, so the same box flipped onto its bare side
-    would get another colour. Left out are the detected labels and all label-paper-white pixels (OpenCV LAB
-    L >= ``paper_min_l``, i.e. L* >= 80, and nearly grey), which also covers undetected labels and glare.
-    White bags measure L* 60-70 and are not affected. Kept unchanged if too little of the parcel remains.
-    """
-    if parcel.mask is None:
-        return
-    covered = np.zeros(parcel.mask.shape, bool)
-    for label in labels:
-        covered |= mapping.mask_to_cloud(label.mask, parcel.mask.shape).astype(bool)
-    covered = cv2.dilate(covered.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)  # label edges/shadow
-    if color_lab is None:
-        color_lab = cv2.cvtColor(cloud_bgr, cv2.COLOR_BGR2LAB)
-    if paper_mask is None:
-        paper_mask = _paper_mask(color_lab, paper_min_l, paper_max_ab)
-    minimum = min_fraction * np.count_nonzero(parcel.mask)
-    for material in (parcel.mask & ~covered & ~paper_mask, parcel.mask & ~covered):
-        if np.count_nonzero(material) >= minimum:
-            parcel.color_lab = median_lab(cloud_bgr, material, color_lab)
-            return
 
 
 class FrameAnalyzer:
@@ -353,7 +299,7 @@ class FrameAnalyzer:
             for parcel, parcel_labels in zip(parcels, assigned):
                 material_color(parcel, parcel_labels, cloud_bgr, mapping, color_lab=color_lab, paper_mask=paper)
 
-        timestamp = frame.info.time_stamp
+        timestamp = frame_timestamp(frame)
         observations = [
             ParcelObservation(parcel, parcel_labels, timestamp,
                               [label_pose_on_parcel(label, parcel, plane) for label in parcel_labels],
