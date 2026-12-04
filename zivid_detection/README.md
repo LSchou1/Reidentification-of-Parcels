@@ -141,6 +141,34 @@ For frame 1 and then every `--report-every N`th frame, `DIR/<frame>/` gets `01_i
 outlines, labels, label-to-parcel, 3D top view, result) and a captioned `panel.png` + `panel.pdf`. Works with
 every detector option; needs matplotlib from `requirements-yolo.txt`.
 
+### 4.3 Offline workflow inspector (separate from cataloging)
+
+Inspect one saved frame without invoking catalog writers, resetting results or changing a production catalog:
+
+```
+python inspect_pipeline.py --input ..\data\zivid\raw\MyCapture.zdf --empty-conveyor ..\data\zivid\raw\MyEmptyBelt --workflow labels
+python inspect_pipeline.py --input ..\data\zivid\raw\MyCapture.zdf --empty-conveyor ..\data\zivid\raw\MyEmptyBelt --workflow parcels --workflow labels --workflow assembly
+python inspect_pipeline.py --input ..\data\zivid\raw\MyCapture.zdf --empty-conveyor ..\data\zivid\raw\MyEmptyBelt --features ..\data\zivid\results\Results-Catalog\Standstill\features.jsonl --catalog-settings ..\data\zivid\results\Results-Catalog\Standstill\parcel_catalog.json --workflow matching
+```
+
+The inspector is an explicit offline command: it reuses the analyzer and matching logic but stores replay state only
+in memory. It does not call the production catalog workflow, open a camera, write features/catalogs, or delete results.
+Every invocation creates a new, collision-resistant report folder under the ignored
+`../data/zivid/inspection/`; existing reports are never overwritten. The default workflow is `all`; `--workflow`
+can be repeated to select `calibration`, `color`, `parcels`, `barcodes`, `labels`, `assembly` or `matching`.
+Selected workflows may run prerequisite computations, but only selected evidence is saved. The report contains
+individual stage images, workflow panels and `evidence.json` with statuses, settings and decision details.
+For matching, `--features` must contain ordered records through the selected frame. The inspector replays those
+records into a fresh in-memory catalog; `--catalog-settings` optionally reads comparison settings from a catalog
+file, but never loads or changes that file's package state. It compares the saved target record with the new frame
+analysis before linking IDs; mismatches are reported, not linked. Missing history/settings limit historical
+fidelity and are identified in the report.
+
+The report covers saved-frame analysis and re-identification only. It does not inspect the greyscale acquisition
+trigger; those monitoring frames are not retained by the capture workflow. Run offline, not concurrently with
+production cataloging on the same machine, to avoid resource contention. The Zivid SDK's internal barcode detector
+steps are opaque; the report explains the SDK results and the pipeline's subsequent decisions.
+
 ## 5. Greyscale-triggered continuous capture
 
 ```
