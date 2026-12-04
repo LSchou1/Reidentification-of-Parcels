@@ -3,7 +3,7 @@ from math import atan2, degrees
 
 import numpy as np
 
-from features.label_placement.placement import box_points
+from ..helpers import box_points
 
 
 def long_axis(points):

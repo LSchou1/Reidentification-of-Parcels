@@ -39,6 +39,16 @@ import cv2
 import numpy as np
 
 from barcode_scanner import BarcodeObservation, BarcodeScanner, require_frame_2d
+import _feature_path
+from features.barcode_size import measure_barcode_size
+from features.decoded_barcode import label_barcode_values
+from features.helpers import _quad_sides
+from features.label_area import measure_label_area
+from features.label_color import measure_label_color
+from features.label_height import measure_label_height_and_tilt
+from features.label_orientation_3d import _quad_angle_deg, measure_label_orientation
+from features.label_print import _dhash, _rectify, measure_label_print
+from features.label_size import measure_label_size
 
 
 # --------------------------------------------------------------------------------------------- geometry
@@ -60,16 +70,6 @@ def _quad_from_rect(rect):
 def _scale_rect(rect, scale, pad=0.0):
     (cx, cy), (w, h), angle = rect
     return (cx, cy), (w * scale + 2 * pad, h * scale + 2 * pad), angle
-
-
-def _quad_angle_deg(quad):
-    dx, dy = quad[1] - quad[0]
-    angle = float(np.degrees(np.arctan2(dy, dx)))
-    return (angle + 90.0) % 180.0 - 90.0
-
-
-def _quad_sides(quad):
-    return float(np.linalg.norm(quad[1] - quad[0])), float(np.linalg.norm(quad[2] - quad[1]))
 
 
 def _fill_quad(shape, quad):
@@ -422,7 +422,7 @@ class Label:
 
     @property
     def texts(self):
-        return sorted({barcode.text for barcode in self.barcodes if barcode.decoded})
+        return label_barcode_values(self.barcodes)
 
     def to_dict(self):
         record = {
@@ -975,13 +975,9 @@ class LabelDetector:
         return found
 
     def _describe(self, gray, paper_lab, ink, label):
-        paper = label.mask & ~ink
-        if paper.any():
-            label.paper_lab = np.median(paper_lab[paper], axis=0).tolist()
-        label.ink_ratio = float(ink[label.mask].mean()) if label.mask.any() else None
-        rectified = _rectify(gray, label.corners_px)
-        label.dhash = _dhash(rectified)
-        label.dhash_180 = _dhash(cv2.rotate(rectified, cv2.ROTATE_180))
+        measure_label_color(label, paper_lab, ink)
+        measure_label_print(label, gray, ink)
+
 
     # ---- step 4: metric features
     def _measure(self, label, xyz, mapping, plane, finite=None):
@@ -1010,22 +1006,18 @@ class LabelDetector:
             return centroid + uv @ axes
 
         corners_uv = to_label_plane(label.corners_px)
-        label.length_mm, label.width_mm = _quad_sides(corners_uv)
-        label.area_mm2 = float(cv2.contourArea(corners_uv.astype(np.float32)))
+        measure_label_size(label, corners_uv)
+        measure_label_area(label, corners_uv)
         center_xyz = to_xyz(corners_uv.mean(axis=0))
         label.center_xyz_mm = center_xyz.tolist()
         label.normal_xyz = normal.tolist()
         for barcode in label.barcodes:
             code_uv = to_label_plane(barcode.corners_px)
-            if barcode.geometry in ("refined", "yolo"):
-                barcode.length_mm, barcode.height_mm = _quad_sides(code_uv)
+            measure_barcode_size(barcode, code_uv)
             barcode.center_xyz_mm = to_xyz(code_uv.mean(axis=0)).tolist()
         if plane is not None:
-            label.height_above_conveyor_mm = float(plane.heights(center_xyz))
-            label.tilt_deg = float(np.degrees(np.arccos(np.clip(abs(normal @ plane.normal), -1.0, 1.0))))
-            long_axis = to_xyz(corners_uv[1]) - to_xyz(corners_uv[0])
-            direction = long_axis @ plane.rotation.T
-            label.orientation_deg = (float(np.degrees(np.arctan2(direction[1], direction[0]))) + 90.0) % 180.0 - 90.0
+            measure_label_height_and_tilt(label, center_xyz, normal, plane)
+            measure_label_orientation(label, corners_uv, to_xyz, plane)
 
 
 # --------------------------------------------------------------------------------------- helpers
@@ -1037,16 +1029,6 @@ def frame_2d_bgr(frame_2d):
 def frame_bgr(frame):
     """Full-resolution sRGB image of a 2D+3D frame or 2D frame; frames without a 2D image are rejected."""
     return frame_2d_bgr(require_frame_2d(frame))
-
-
-def _rectify(gray, quad, height=64, length=None):
-    """Warp a quad to an axis-aligned image with p0->p1 along X."""
-    side_a, side_b = _quad_sides(quad)
-    if length is None:
-        length = int(round(height * side_a / max(side_b, 1.0)))
-    size = (max(int(length), 1), max(int(height), 1))
-    target = np.array([[0, 0], [size[0] - 1, 0], [size[0] - 1, size[1] - 1], [0, size[1] - 1]], np.float32)
-    return cv2.warpPerspective(gray, cv2.getPerspectiveTransform(quad.astype(np.float32), target), size)
 
 
 def _weighted_norm(difference, weights):
@@ -1085,12 +1067,6 @@ def _edge_support(plane, edge, inward, step, threshold, weights, tolerance=2):
     if best is None or not np.isfinite(best).any():
         return 0.0
     return float(np.mean(best[np.isfinite(best)] >= threshold))
-
-
-def _dhash(image):
-    small = cv2.resize(image, (9, 8), interpolation=cv2.INTER_AREA).astype(np.int16)
-    bits = (small[:, 1:] > small[:, :-1]).flatten()
-    return int(sum(1 << i for i, bit in enumerate(bits) if bit))
 
 
 def hash_distance(a: Label, b: Label):

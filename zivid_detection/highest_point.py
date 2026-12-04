@@ -13,29 +13,10 @@ import math
 from pathlib import Path
 import sys
 
-import numpy as np
 from PIL import Image, ImageDraw
 
-
-def find_highest_point(xyz, min_z=700.0, max_z=1700.0):
-    """Return (row, column, XYZ in mm), or None when no valid point exists.
-
-    Smallest camera-Z represents greatest height only when the camera looks
-    straight down at a reference surface perpendicular to its Z axis.
-    """
-    if xyz.ndim != 3 or xyz.shape[2] != 3:
-        raise ValueError("Expected an organized XYZ array with shape (height, width, 3).")
-    if not np.isfinite([min_z, max_z]).all() or not 0 < min_z < max_z:
-        raise ValueError("Depth limits must be finite and satisfy 0 < min_z < max_z.")
-
-    depth = xyz[:, :, 2]
-    valid = np.isfinite(xyz).all(axis=2) & (depth >= min_z) & (depth <= max_z)
-    if not valid.any():
-        return None
-
-    index = np.argmin(np.where(valid, depth, np.inf))
-    row, column = np.unravel_index(index, depth.shape)
-    return int(row), int(column), xyz[row, column].copy()
+import _feature_path
+from features.highest_point import find_highest_point
 
 
 def highest_point_of_frame(frame, min_z=700.0, max_z=1700.0):
