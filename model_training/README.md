@@ -1,5 +1,7 @@
 # Parcel, label and barcode detection with YOLO OBB
 
+Ny i koden? Se [den danske læseguide](docs/code_guide.md) for filernes ansvar, træningsforløbet og centrale begreber.
+
 This project trains and evaluates **YOLOv8s-OBB** oriented bounding boxes for
 `barcode`, `label` and `parcel`. One command-line workflow covers annotation
 review, a frozen train/validation/test split, training, confidence selection,
@@ -50,7 +52,7 @@ The importer verifies copies and refuses to replace different existing files.
 `--include-results` also imports existing frozen splits, checkpoints and reports;
 omit it for a new experiment from raw photos and annotations. Nothing is downloaded
 or uploaded. Alternatively use `--data-root /path/to/private/project` on every
-`obb.py` command; the asset folder must contain `data/` and `models/`.
+`obb.py` command; the asset folder must contain `data/`. Models are resolved independently from this module.
 Do not put private assets in `src/`, `docs/` or another tracked folder.
 
 ## Train a new experiment
@@ -71,6 +73,29 @@ with that exact model and saved confidence. Read the report in
 `data/output/obb/my_experiment/test/index.html`.
 The split seed (42) and training seed (0) are separate settings. Device and library
 versions can affect results; this is not a guarantee of identical scores on another GPU.
+
+## Evaluate a bundled model on a frozen dataset
+
+A complete frozen dataset contains images, YOLO labels, `data.yaml`, `split.json`
+and `manifest.json`. Validation/test do not require the original annotation JSON
+or a copy of the old training directory. Use a config whose batches/classes match
+that dataset. The report dataset works with the batch 16 and 24 configs:
+
+```sh
+python obb.py validate --config configs/batch16.yaml --dataset /path/to/frozen/dataset --select-confidence --output /path/to/new/validation
+python obb.py test --config configs/batch16.yaml --dataset /path/to/frozen/dataset --threshold-from /path/to/new/validation/analysis.json --output /path/to/new/test
+```
+
+The test checks the validation model/dataset hashes before scoring. A validation
+report from batch 16 cannot be used to test batch 24. Existing output folders are
+never overwritten. `--weights PATH` explicitly selects a checkpoint for prediction,
+validation or test; during training it selects initialization only, and the newly
+trained `best.pt` is used for automatic validation/test.
+
+Model selection is: explicit `--weights`, then a local run's `best.pt`, then the
+config's bundled `trained_weights`. Training and `predict --pretrained` use the
+config's `weights`, resolved relative to this module. Absolute config paths are
+also supported. `--data-root` never changes these configured model paths.
 
 ## Use the report experiments
 
@@ -93,10 +118,12 @@ python obb.py predict --config configs/batch16.yaml --source /path/to/images
 ```
 
 Prediction uses confidence 0.35 in the report configs. It saves images and OBB
-coordinates under the run's `predictions/` directory. Choose a new run name and
-provide `--weights /path/to/best.pt` for subsequent prediction batches.
+coordinates under the run's `predictions/<timestamp>_<id>/` directory. You can
+use `--output /path/to/new/output` to choose an explicit destination.
+By default every prediction creates a timestamped subfolder, so repeating a command
+keeps previous predictions intact.
 Training uses pretrained `models/yolov8s-obb.pt`; prediction normally uses the
-chosen run's trained `best.pt`, falling back to the bundled `prediction_weights`
+chosen run's trained `best.pt`, falling back to the bundled `trained_weights`
 when that local experiment is absent. The original pretrained model has aerial classes
 and cannot meaningfully detect our three classes before fine-tuning.
 
@@ -112,34 +139,10 @@ src/obb_*.py                Dataset, training, evaluation, gallery and curve ana
 src/obb_editor.js           Browser annotation editor
 analysis/matlab/           MATLAB source; no saved figures or private data
 scripts/                   Local asset import and Git privacy check
-tests/                     Synthetic-data Python tests and JavaScript editor tests
 data/                      Local images, annotations, frozen datasets and results
 models/                    Published pretrained and batch 16/24 checkpoints
 ```
 
-The original data/output layout is retained so existing reports and the external
-MATLAB Live Script keep working. `tmp/`, `.venv/` and `exports/` are local and ignored.
-Python dependencies are installed normally; no code is loaded from `tmp/`.
+Experiment datasets, checkpoints and metrics are stored persistently under the private asset root in `data/output/obb/`.
 
-## Development and pre-push checks
-
-```sh
-python -m pip install -r requirements-dev.txt
-python -m pytest -q
-node tests/test_obb_editor.js
-python scripts/check_repository.py
-git diff --cached --stat
-```
-
-Node.js 22 is only needed for editor tests. MATLAB is optional. The commands above use synthetic images and need no private dataset.
-The repository checker also covers `zivid_detection/` and `examples/`, rejecting
-recordings, generated assets, license files, secrets, and notebook saved outputs.
-Published weights under each module's `models/` folder are permitted. Private
-assets can live under the root's ignored `data/model_training/`; pass
-`--data-root ../data/model_training` when using that location.
-There is no active GitHub Actions workflow: the shared repository root is kept
-to README and team module folders. Run these checks locally before pushing. Real-model smoke-test instructions
-are in [docs/verification.md](docs/verification.md).
-
-The source-only snapshot before cleanup is branch `backup/pre-cleanup-20261202`.
-[Migration notes](docs/migration.md) explain the removed legacy code and preserved assets.
+Run `python scripts/check_repository.py` to check the Git index for private assets.

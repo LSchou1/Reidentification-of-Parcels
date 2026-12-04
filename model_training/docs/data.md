@@ -3,10 +3,11 @@
 Only the three explicitly published checkpoints under `models/` are shipped in Git.
 Datasets, annotations, other checkpoints, ZIP bundles and generated reports stay local. Get the private assets separately from the project owner. Existing owners
 can keep their asset folders where they are and pass `--data-root PATH`.
-Paths below are relative to that asset root (by default the `model_training/` root):
+Model weights are included in the module; the private asset folder does not need
+a `models/` directory. Paths below are relative to that asset root (by default the
+`model_training/` root):
 
 ```text
-models/yolov8s-obb.pt
 data/raw/<batch>/<image>.png
 data/annotated/<batch>/obb/annotations.json
 data/output/obb/datasets/<dataset_name>/

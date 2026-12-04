@@ -14,7 +14,7 @@ def digest(path):
 
 def import_assets(source, destination, results=False):
     source, destination = Path(source).resolve(), Path(destination).resolve()
-    paths = [Path('models/yolov8s-obb.pt')]
+    paths = []  # Model checkpoints are supplied with the code, independently of private data.
     for batch in BATCHES:
         paths += [Path('data/raw') / batch, Path('data/annotated') / batch / 'obb/annotations.json']
     if results:
