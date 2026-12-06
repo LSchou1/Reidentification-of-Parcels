@@ -4,9 +4,9 @@
 
 Open the report's saved Live Scripts and figures in `rapport_analyse/`. To
 regenerate the validation plots with the bundled results, run
-`model_training/analysis/matlab/OBB_validering_med_mAP.m` in MATLAB R2025a.
+`rapport_analyse/plot_obb_validation.m` in MATLAB R2025a.
 
-| Report section | Bundled data under `model_training/analysis/matlab/results/` |
+| Report section | Bundled data under `model_training/analysis_files/` |
 | --- | --- |
 | Training and validation | Batch 16 and batch 24 each contain 50 epochs. The loss plots use `training/results.csv`; the mAP plot uses `training/matlab_training_map.csv`. The chosen batch 16 threshold and grid are in `batch16/val/`. |
 | Test | `batch16/test/analysis.json` contains aggregate results for 76 test images at confidence 0.30 and polygon IoU 0.50. |

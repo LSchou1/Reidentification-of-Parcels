@@ -3,7 +3,7 @@
 % Analysen sammenligner batch 16 og 24 ud fra validerings-mAP50–95 pr. epoke. Den bedste model vælges automatisk til tærskelanalyserne. Confidence-kurven viser precision, recall og F1 ved fast IoU 0,50. Kør hele Live Scriptet med Run i MATLAB.
 
 % Sammenlign de to forsøg, og vælg modellen med højest validerings-mAP50-95.
-obbFolder = fullfile(fileparts(mfilename('fullpath')), 'results');
+obbFolder = fullfile(fileparts(mfilename('fullpath')), '..', 'model_training', 'analysis_files');
 runNames = {'batch16', 'batch24'};
 batchSizes = [16; 24];
 trainingMaps = cell(numel(runNames), 1);

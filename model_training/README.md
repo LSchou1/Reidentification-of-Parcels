@@ -131,7 +131,7 @@ obb.py / obb.yaml           Main commands and default configuration
 configs/                   Batch 16 and batch 24 report configurations
 src/obb_*.py                Dataset, training, evaluation, gallery and curve analysis
 src/obb_editor.js           Browser annotation editor
-analysis/matlab/           Final report Live Scripts and aggregate results
+analysis_files/            Report CSV and JSON files
 scripts/                   Local asset import and Git privacy check
 data/                      Local images, annotations, frozen datasets and results
 models/                    Published pretrained and batch 16/24 checkpoints
