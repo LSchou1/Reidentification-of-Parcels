@@ -136,6 +136,33 @@ class ParcelFeatureTests(unittest.TestCase):
         self.assertEqual(len(parcels), 1)
         self.assertAlmostEqual(parcels[0].area_mm2, 10000, delta=600)
 
+    def test_guard_missing_from_empty_capture_is_excluded_without_masking_belt_holes(self):
+        guards = [(0, 0, 300, 25, 80.0), (0, 375, 300, 25, 80.0)]
+        empty, plane = scene(guards)
+        empty[70:210, 375:] = np.nan  # guard is visible in parcel frames, but not in the reference
+        empty[110:150, 280:320] = np.nan  # an interior belt hole must not become an obstacle
+        ignore = background_mask(empty, plane)
+        self.assertTrue(ignore[:, 375:].all())
+        self.assertFalse(ignore[110:150, 280:320].any())
+        xyz, _ = scene([*guards, (80, 260, 100, 100, 40.0)])
+        for regions in (None, [np.ones(empty.shape[:2], bool)]):
+            with self.subTest(yolo_regions=regions is not None):
+                partial = []
+                parcels = extract_parcels(xyz, plane, ignore_mask=ignore, partial=partial, regions=regions)
+                self.assertEqual(len(parcels), 1)
+                self.assertEqual(partial, [])
+                self.assertFalse(parcels[0].mask[:, 375:].any())
+                self.assertAlmostEqual(parcels[0].area_mm2, 10000, delta=600)
+
+    def test_background_rows_without_belt_points_do_not_mask_the_whole_row(self):
+        empty, plane = scene([(100, 180, 30, 40, 80.0)])
+        empty[100:130, :180] = np.nan
+        empty[100:130, 220:] = np.nan
+        ignore = background_mask(empty, plane)
+        self.assertTrue(ignore[100:130, 180:220].all())
+        self.assertFalse(ignore[100:130, :160].any())
+        self.assertFalse(ignore[100:130, 240:].any())
+
     def test_yolo_regions_split_touching_parcels_that_the_height_map_merges(self):
         xyz, plane = scene([(100, 100, 80, 100, 50.0), (100, 200, 80, 100, 40.0)])
         self.assertEqual(len(extract_parcels(xyz, plane)), 1)

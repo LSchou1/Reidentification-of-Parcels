@@ -285,9 +285,16 @@ def height_map(xyz, plane):
 
 
 def background_mask(empty_xyz, plane, config: ParcelConfig | None = None):
-    """Pixels that are already high on the empty belt (rails, guards); only valid for a fixed camera."""
+    """Raised obstacles and pixels beyond the empty belt's side boundaries; fixed camera only."""
     config = config or ParcelConfig()
-    high = (np.nan_to_num(height_map(empty_xyz, plane), nan=0.0) > config.min_height_mm).astype(np.uint8)
+    heights = height_map(empty_xyz, plane)
+    high = (heights > config.min_height_mm).astype(np.uint8)
+    belt = np.isfinite(heights) & (np.abs(heights) <= config.min_height_mm)
+    left, right = _edge_profile(belt.T, 1)
+    columns = np.arange(heights.shape[1])[None, :]
+    # Missing guard returns must not open gaps outside the calibrated belt.
+    high |= (belt.any(axis=1)[:, None]
+             & ((columns < left[:, None]) | (columns > right[:, None]))).astype(np.uint8)
     size = 2 * config.background_margin_px + 1
     return cv2.dilate(high, np.ones((size, size), np.uint8)).astype(bool)
 

@@ -283,7 +283,8 @@ class FrameAnalyzer:
                                median_absolute_residual_mm=float(np.median(residuals)) if residuals.size else None,
                                p95_absolute_residual_mm=float(np.percentile(residuals, 95)) if residuals.size else None)
             diagnostics.record("calibration", "guard_mask", image=analyzer.ignore_mask,
-                               explanation="Raised empty-belt regions, dilated and excluded from parcel masks.",
+                               explanation=("Raised empty-belt regions and pixels beyond the calibrated belt's "
+                                            "side boundaries, dilated and excluded from parcel masks."),
                                background_margin_px=config.background_margin_px)
         return analyzer
 

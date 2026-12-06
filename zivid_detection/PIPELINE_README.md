@@ -124,8 +124,12 @@ The plane is fitted **once, from the empty-belt capture** (`ConveyorPlane.fit_em
 The normal is oriented towards the camera, and the plane is stored as a rotation + centroid: `to_plane_coords` gives
 belt X/Y in mm and Z = height above the belt.
 
-**Ignore mask:** everything already more than 6 mm high on the empty belt (side guards, rails) is dilated by 7 px and
-cleared from every frame's parcel mask, so guards never become parcels or merge with a parcel touching them.
+**Ignore mask:** everything already more than 6 mm high on the empty belt (side guards, rails), plus pixels outside
+the belt's left/right boundaries, is dilated by 7 px and cleared from every frame's parcel mask. The boundaries are
+the first and last valid points within 6 mm of the plane in each row containing belt points. This excludes guards
+even where the empty capture has missing 3D returns; colour is not used. Interior missing-data holes are not masked
+just because they are missing, and rows without belt points retain only the raised-obstacle mask. Parcels extending
+beyond the calibrated belt boundaries are clipped by this mask.
 
 **Placement check:** nothing can be below the belt. If more than 5 % of a frame's points are more than 15 mm below the
 empty-belt plane (or the point cloud has another size), the camera has moved since the empty belt was recorded, and
