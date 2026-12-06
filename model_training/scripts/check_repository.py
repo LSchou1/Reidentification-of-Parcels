@@ -11,6 +11,13 @@ def forbidden_paths(paths, read_blob):
         'model_training/data/annotated/.gitkeep', 'model_training/data/output/.gitkeep',
         'model_training/models/.gitkeep', 'model_training/models/checksums.json',
         'model_training/models/README.md',
+        # Aggregate tables required by the two report Live Scripts.
+        'model_training/analysis/matlab/results/batch16/training/results.csv',
+        'model_training/analysis/matlab/results/batch16/training/matlab_training_map.csv',
+        'model_training/analysis/matlab/results/batch16/val/threshold_grid.csv',
+        'model_training/analysis/matlab/results/batch16/val/matlab_iou_curve.csv',
+        'model_training/analysis/matlab/results/batch24/training/results.csv',
+        'model_training/analysis/matlab/results/batch24/training/matlab_training_map.csv',
         'zivid_detection/experiments/camera_settings/results-template.csv',
         # Figures explicitly included in the bachelor report.
         'rapport_analyse/F1-score-3xIOU.png',

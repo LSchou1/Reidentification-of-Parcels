@@ -1,0 +1,83 @@
+{
+  "split": "val",
+  "provenance": {
+    "model_sha256": "ed79f2371fece99f93efed1bfc7b4d522b1689eac0151eceef3ae483249d3318",
+    "dataset_sha256": "c608d111d2098e5b8ba198b5208013b4e140b9a8fdaed19220bbf44c0846d408"
+  },
+  "classes": {
+    "barcode": {
+      "tp": 268,
+      "fp": 28,
+      "fn": 44
+    },
+    "label": {
+      "tp": 376,
+      "fp": 16,
+      "fn": 38
+    },
+    "parcel": {
+      "tp": 555,
+      "fp": 4,
+      "fn": 23
+    }
+  },
+  "iou": 0.5,
+  "confidence": 0.3,
+  "mean_matched_iou": 0.8018743572906593,
+  "confusion": {
+    "barcode": {
+      "barcode": 268,
+      "label": 0,
+      "parcel": 0,
+      "background": 44
+    },
+    "label": {
+      "barcode": 0,
+      "label": 373,
+      "parcel": 1,
+      "background": 40
+    },
+    "parcel": {
+      "barcode": 0,
+      "label": 3,
+      "parcel": 553,
+      "background": 22
+    },
+    "background": {
+      "barcode": 28,
+      "label": 16,
+      "parcel": 5,
+      "background": 0
+    }
+  },
+  "iou_sensitivity": [
+    {
+      "iou": 0.5,
+      "tp": 1199,
+      "fp": 48,
+      "fn": 105,
+      "precision": 0.9615076182838813,
+      "recall": 0.9194785276073619,
+      "f1": 0.9400235201881615
+    },
+    {
+      "iou": 0.75,
+      "tp": 856,
+      "fp": 391,
+      "fn": 448,
+      "precision": 0.6864474739374499,
+      "recall": 0.656441717791411,
+      "f1": 0.671109368874951
+    },
+    {
+      "iou": 0.95,
+      "tp": 25,
+      "fp": 1222,
+      "fn": 1279,
+      "precision": 0.020048115477145148,
+      "recall": 0.019171779141104295,
+      "f1": 0.01960015680125441
+    }
+  ],
+  "image_count": 75
+}

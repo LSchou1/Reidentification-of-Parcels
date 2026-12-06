@@ -97,24 +97,18 @@ config's bundled `trained_weights`. Training and `predict --pretrained` use the
 config's `weights`, resolved relative to this module. Absolute config paths are
 also supported. `--data-root` never changes these configured model paths.
 
-## Use the report experiments
+## Report results and bundled models
 
-`configs/batch16.yaml` and `configs/batch24.yaml` identify the existing report runs.
-They preserve their epochs, batch and patience settings. To train a fresh repeat,
-use `--run-name repeat_batch16` so the historical results remain untouched.
+Open [the report analysis](docs/analysis.md) for the final batch 16 and batch 24
+training curves and the batch 16 validation and test figures. The MATLAB files
+read the aggregate results bundled with the report.
+
+`obb.yaml` selects batch 16 for a fresh clone. Use `configs/batch24.yaml` to
+choose batch 24, or use `--weights` to override the checkpoint.
 
 ```sh
-# Regenerate mAP, box loss and classification loss plots from existing CSV files.
-python obb.py analyze --config configs/batch16.yaml --against obb_50epo_24batch
-
-# Complete test evaluation only if that run's test/ folder does not already exist.
-python obb.py test --config configs/batch16.yaml
-
-# Compare completed test reports from the same frozen dataset.
-python obb.py compare --config configs/batch16.yaml --against obb_50epo_24batch
-
-# Predict without any manual annotations.
-python obb.py predict --config configs/batch16.yaml --source /path/to/images
+python obb.py predict --source /path/to/images
+python obb.py predict --config configs/batch24.yaml --source /path/to/images
 ```
 
 Prediction defaults to confidence 0.30 for batch 16 and 0.35 for batch 24. It saves images and OBB
@@ -137,7 +131,7 @@ obb.py / obb.yaml           Main commands and default configuration
 configs/                   Batch 16 and batch 24 report configurations
 src/obb_*.py                Dataset, training, evaluation, gallery and curve analysis
 src/obb_editor.js           Browser annotation editor
-analysis/matlab/           MATLAB source; no saved figures or private data
+analysis/matlab/           Final report Live Scripts and aggregate results
 scripts/                   Local asset import and Git privacy check
 data/                      Local images, annotations, frozen datasets and results
 models/                    Published pretrained and batch 16/24 checkpoints
