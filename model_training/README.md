@@ -117,7 +117,7 @@ python obb.py compare --config configs/batch16.yaml --against obb_50epo_24batch
 python obb.py predict --config configs/batch16.yaml --source /path/to/images
 ```
 
-Prediction uses confidence 0.35 in the report configs. It saves images and OBB
+Prediction defaults to confidence 0.30 for batch 16 and 0.35 for batch 24. It saves images and OBB
 coordinates under the run's `predictions/<timestamp>_<id>/` directory. You can
 use `--output /path/to/new/output` to choose an explicit destination.
 By default every prediction creates a timestamped subfolder, so repeating a command

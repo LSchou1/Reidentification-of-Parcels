@@ -122,7 +122,7 @@ python parcel_catalog.py --dataset Standstill --barcode-detector yolo-guided
 | `--label-detector heuristic\|yolo` | `heuristic` (default): label edges / paper growth / text blocks. `yolo`: YOLO label boxes; codes join the box they lie in. |
 | `--barcode-detector api\|yolo\|yolo-guided` | `api` (default): Zivid barcode API. `yolo`: YOLO boxes only (located, not decoded). `yolo-guided`: the API decodes only candidates inside YOLO barcode boxes; every box gets a status `decoded`, `sdk_candidate_not_decoded` or `missed_by_sdk`. |
 | `--yolo-weights FILE` | Other weights (default `../model_training/models/batch16-best.pt`). |
-| `--yolo-confidence X`, `--yolo-guided-confidence X` | Box thresholds (default 0.35; barcode boxes for `yolo-guided` 0.2). |
+| `--yolo-confidence X`, `--yolo-guided-confidence X` | Box thresholds (default 0.30; barcode boxes for `yolo-guided` 0.2). |
 | `--yolo-iou X`, `--yolo-imgsz N`, `--yolo-device cpu\|0` | NMS IoU (0.5), inference size (1280), device (CUDA if available). |
 
 The defaults give exactly the previous output. With a YOLO option, each `features.jsonl` record gets a `detectors`

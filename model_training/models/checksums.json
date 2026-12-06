@@ -5,13 +5,13 @@
     "training_run": null
   },
   "batch16-best.pt": {
-    "sha256": "064e6cd5a4c42715de0753313949c77d6bd342f58e0ab610f46aeb90729dc561",
-    "bytes": 24518931,
-    "training_run": "obb_original_e50_b16_20261126"
+    "sha256": "ed79f2371fece99f93efed1bfc7b4d522b1689eac0151eceef3ae483249d3318",
+    "bytes": 24518995,
+    "training_run": "batch16-after-batch24"
   },
   "batch24-best.pt": {
-    "sha256": "9ffcc616f246e4cbdb4d63f13bd13df5b2193485b335681f5022ab94851cbe95",
-    "bytes": 23582163,
-    "training_run": "obb_50epo_24batch"
+    "sha256": "4b30969c38c66960d4eefff372e5deca40809a9e115de7016e06cc0cdfe33f1a",
+    "bytes": 23582227,
+    "training_run": "batch24-nms-restart"
   }
 }
