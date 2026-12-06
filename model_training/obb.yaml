@@ -12,7 +12,7 @@ weights: models/yolov8s-obb.pt
 trained_weights: models/batch16-best.pt
 device: auto                 # CUDA, then MPS, then CPU; override with --device.
 imgsz: 1280
-confidence: 0.35             # Prediction default; train selects confidence on validation.
+confidence: 0.30             # Prediction default; train selects confidence on validation.
 iou: 0.50
 seed: 42
 training: {epochs: 50, batch: 16, patience: 15, seed: 0, workers: 0}

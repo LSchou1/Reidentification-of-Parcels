@@ -7,11 +7,22 @@ import subprocess
 def forbidden_paths(paths, read_blob):
     forbidden = []
     placeholders = {
-        'model_training/data/README.md', 'model_training/data/raw/.gitkeep',
-        'model_training/data/annotated/.gitkeep', 'model_training/data/output/.gitkeep',
         'model_training/models/.gitkeep', 'model_training/models/checksums.json',
         'model_training/models/README.md',
+        # Aggregate tables required by the two report Live Scripts.
+        'model_training/analysis_files/batch16/training/results.csv',
+        'model_training/analysis_files/batch16/training/matlab_training_map.csv',
+        'model_training/analysis_files/batch16/val/threshold_grid.csv',
+        'model_training/analysis_files/batch16/val/matlab_iou_curve.csv',
+        'model_training/analysis_files/batch24/training/results.csv',
+        'model_training/analysis_files/batch24/training/matlab_training_map.csv',
         'zivid_detection/experiments/camera_settings/results-template.csv',
+        # Figures explicitly included in the bachelor report.
+        'rapport_analyse/F1-score-3xIOU.png',
+        'rapport_analyse/F1-score.png',
+        'rapport_analyse/mAP50-95_validering.png',
+        'rapport_analyse/ml_test_metrics.png',
+        'rapport_analyse/obb_loss.png',
     }
     private_dirs = {'data', 'raw', 'annotated', 'captures', 'outputs', 'exports', 'tmp',
                     'private', 'licenses', 'secrets', '.venv', 'venv', '__pycache__',

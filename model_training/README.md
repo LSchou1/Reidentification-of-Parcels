@@ -48,7 +48,8 @@ python scripts/import_assets.py --from /path/to/private/project --include-result
 python obb.py check
 ```
 
-The importer verifies copies and refuses to replace different existing files.
+The importer defaults to `data/` at the repository root and verifies each copy.
+Use `--to` to choose another asset root. Existing files with different contents are protected.
 `--include-results` also imports existing frozen splits, checkpoints and reports;
 omit it for a new experiment from raw photos and annotations. Nothing is downloaded
 or uploaded. Alternatively use `--data-root /path/to/private/project` on every
@@ -97,27 +98,21 @@ config's bundled `trained_weights`. Training and `predict --pretrained` use the
 config's `weights`, resolved relative to this module. Absolute config paths are
 also supported. `--data-root` never changes these configured model paths.
 
-## Use the report experiments
+## Report results and bundled models
 
-`configs/batch16.yaml` and `configs/batch24.yaml` identify the existing report runs.
-They preserve their epochs, batch and patience settings. To train a fresh repeat,
-use `--run-name repeat_batch16` so the historical results remain untouched.
+Open [the report analysis](docs/analysis.md) for the final batch 16 and batch 24
+training curves and the batch 16 validation and test figures. The MATLAB files
+read the aggregate results bundled with the report.
+
+`obb.yaml` selects batch 16 for a fresh clone. Use `configs/batch24.yaml` to
+choose batch 24, or use `--weights` to override the checkpoint.
 
 ```sh
-# Regenerate mAP, box loss and classification loss plots from existing CSV files.
-python obb.py analyze --config configs/batch16.yaml --against obb_50epo_24batch
-
-# Complete test evaluation only if that run's test/ folder does not already exist.
-python obb.py test --config configs/batch16.yaml
-
-# Compare completed test reports from the same frozen dataset.
-python obb.py compare --config configs/batch16.yaml --against obb_50epo_24batch
-
-# Predict without any manual annotations.
-python obb.py predict --config configs/batch16.yaml --source /path/to/images
+python obb.py predict --source /path/to/images
+python obb.py predict --config configs/batch24.yaml --source /path/to/images
 ```
 
-Prediction uses confidence 0.35 in the report configs. It saves images and OBB
+Prediction defaults to confidence 0.30 for batch 16 and 0.35 for batch 24. It saves images and OBB
 coordinates under the run's `predictions/<timestamp>_<id>/` directory. You can
 use `--output /path/to/new/output` to choose an explicit destination.
 By default every prediction creates a timestamped subfolder, so repeating a command
@@ -137,12 +132,13 @@ obb.py / obb.yaml           Main commands and default configuration
 configs/                   Batch 16 and batch 24 report configurations
 src/obb_*.py                Dataset, training, evaluation, gallery and curve analysis
 src/obb_editor.js           Browser annotation editor
-analysis/matlab/           MATLAB source; no saved figures or private data
+analysis_files/            Report CSV and JSON files
 scripts/                   Local asset import and Git privacy check
-data/                      Local images, annotations, frozen datasets and results
 models/                    Published pretrained and batch 16/24 checkpoints
 ```
 
-Experiment datasets, checkpoints and metrics are stored persistently under the private asset root in `data/output/obb/`.
+Local images, annotations and outputs live in the repository root’s `data/` folder.
+The full batch 16 and 24 runs are under `data/output/obb/final/`.
+The OBB MATLAB files and saved report figures are in `rapport_analyse/`.
 
 Run `python scripts/check_repository.py` to check the Git index for private assets.
