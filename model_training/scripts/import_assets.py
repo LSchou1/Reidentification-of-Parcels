@@ -48,7 +48,8 @@ def import_assets(source, destination, results=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--from', dest='source', type=Path, required=True)
-    parser.add_argument('--to', type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument('--to', type=Path, default=Path(__file__).resolve().parents[2],
+                        help='Destination containing data/ (default: repository root)')
     parser.add_argument('--include-results', action='store_true', help='Also copy frozen datasets, checkpoints and reports')
     args = parser.parse_args()
     import_assets(args.source, args.to, args.include_results)

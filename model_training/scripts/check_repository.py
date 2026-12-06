@@ -7,8 +7,6 @@ import subprocess
 def forbidden_paths(paths, read_blob):
     forbidden = []
     placeholders = {
-        'model_training/data/README.md', 'model_training/data/raw/.gitkeep',
-        'model_training/data/annotated/.gitkeep', 'model_training/data/output/.gitkeep',
         'model_training/models/.gitkeep', 'model_training/models/checksums.json',
         'model_training/models/README.md',
         # Aggregate tables required by the two report Live Scripts.

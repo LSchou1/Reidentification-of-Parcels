@@ -50,7 +50,7 @@ def parse_arguments():
     parser.add_argument("--pretrained", action="store_true", help="Predict with the original OBB model")
     parser.add_argument("--against", help="Other run name for a test comparison")
     parser.add_argument("--config", type=Path, help="Configuration file (default: obb.yaml)")
-    parser.add_argument("--data-root", type=Path, help="Folder containing private data/ and experiment outputs; does not change model paths")
+    parser.add_argument("--data-root", type=Path, help="Folder containing private data/ and experiment outputs (default: repository root)")
     parser.add_argument("--run-name", help="Override experiment name without editing YAML")
     parser.add_argument("--device", help="cpu, mps, CUDA index such as 0, or auto")
     parser.add_argument("--source", type=Path, help="Prediction image or directory")
@@ -84,7 +84,7 @@ def simple_folder_name(value):
 def main():
     parser, args = parse_arguments()
     config = yaml.safe_load((args.config or ROOT / "obb.yaml").read_text(encoding="utf-8"))
-    asset_root = (args.data_root or ROOT).resolve()
+    asset_root = (args.data_root or ROOT.parent).resolve()
     if args.run_name:
         config["run_name"] = args.run_name
     if args.device:

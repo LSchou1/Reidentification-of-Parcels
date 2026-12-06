@@ -48,7 +48,8 @@ python scripts/import_assets.py --from /path/to/private/project --include-result
 python obb.py check
 ```
 
-The importer verifies copies and refuses to replace different existing files.
+The importer defaults to `data/` at the repository root and verifies each copy.
+Use `--to` to choose another asset root. Existing files with different contents are protected.
 `--include-results` also imports existing frozen splits, checkpoints and reports;
 omit it for a new experiment from raw photos and annotations. Nothing is downloaded
 or uploaded. Alternatively use `--data-root /path/to/private/project` on every
@@ -133,10 +134,11 @@ src/obb_*.py                Dataset, training, evaluation, gallery and curve ana
 src/obb_editor.js           Browser annotation editor
 analysis_files/            Report CSV and JSON files
 scripts/                   Local asset import and Git privacy check
-data/                      Local images, annotations, frozen datasets and results
 models/                    Published pretrained and batch 16/24 checkpoints
 ```
 
-Experiment datasets, checkpoints and metrics are stored persistently under the private asset root in `data/output/obb/`.
+Local images, annotations and outputs live in the repository root’s `data/` folder.
+The full batch 16 and 24 runs are under `data/output/obb/final/`.
+The OBB MATLAB files and saved report figures are in `rapport_analyse/`.
 
 Run `python scripts/check_repository.py` to check the Git index for private assets.

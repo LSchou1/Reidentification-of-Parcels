@@ -3,7 +3,7 @@
 Use `python obb.py --help`. Commands accept `--config FILE`, `--data-root FOLDER`,
 `--run-name NAME` and `--device auto|cpu|mps|0`. Relative asset paths in YAML are
 relative to the module root, not to the data root or config file.
-`--data-root` only changes private data and default experiment-output locations. Defaults are `model_training/obb.yaml` and the `model_training/` folder.
+`--data-root` only changes private data and default experiment-output locations. The default config is `model_training/obb.yaml`; the default data root is the repository root.
 
 ## Annotation review
 
