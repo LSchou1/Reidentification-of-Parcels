@@ -12,6 +12,12 @@ def forbidden_paths(paths, read_blob):
         'model_training/models/.gitkeep', 'model_training/models/checksums.json',
         'model_training/models/README.md',
         'zivid_detection/experiments/camera_settings/results-template.csv',
+        # Figures explicitly included in the bachelor report.
+        'rapport_analyse/F1-score-3xIOU.png',
+        'rapport_analyse/F1-score.png',
+        'rapport_analyse/mAP50-95_validering.png',
+        'rapport_analyse/ml_test_metrics.png',
+        'rapport_analyse/obb_loss.png',
     }
     private_dirs = {'data', 'raw', 'annotated', 'captures', 'outputs', 'exports', 'tmp',
                     'private', 'licenses', 'secrets', '.venv', 'venv', '__pycache__',
