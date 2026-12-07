@@ -1,19 +1,27 @@
 """Reject private assets and saved notebook output in the repository Git index."""
 import json
+from io import BytesIO
 from pathlib import PurePosixPath
 import subprocess
+from zipfile import ZipFile
+from xml.etree import ElementTree
+
+
+def has_matlab_output(blob):
+    with ZipFile(BytesIO(blob)) as notebook:
+        output = ElementTree.fromstring(notebook.read('matlab/output.xml'))
+    return any(len(section) for section in (output.find('outputArray'), output.find('regionArray'))
+               if section is not None)
 
 
 def forbidden_paths(paths, read_blob):
     forbidden = []
     placeholders = {
-        'model_training/data/README.md', 'model_training/data/raw/.gitkeep',
-        'model_training/data/annotated/.gitkeep', 'model_training/data/output/.gitkeep',
         'model_training/models/.gitkeep', 'model_training/models/checksums.json',
         'model_training/models/README.md',
         'zivid_detection/experiments/camera_settings/results-template.csv',
     }
-    private_dirs = {'data', 'raw', 'annotated', 'captures', 'outputs', 'exports', 'tmp',
+    private_dirs = {'data', 'raw', 'annotated', 'captures', 'outputs', 'exports', 'analysis_files', 'tmp',
                     'private', 'licenses', 'secrets', '.venv', 'venv', '__pycache__',
                     '.pytest_cache', '.ipynb_checkpoints'}
     asset_suffixes = {'.zdf', '.ply', '.pcd', '.zip', '.7z', '.jpg', '.jpeg', '.png',
@@ -38,6 +46,8 @@ def forbidden_paths(paths, read_blob):
             notebook = json.loads(read_blob(name))
             if any(cell.get('outputs') or cell.get('attachments') for cell in notebook.get('cells', [])):
                 forbidden.append(name)
+        if path.suffix.lower() == '.mlx' and has_matlab_output(read_blob(name)):
+            forbidden.append(name)
     return forbidden
 
 

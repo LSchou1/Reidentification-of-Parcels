@@ -26,7 +26,7 @@ class YoloConfig:
     """Inference settings; the defaults match ``model_training/configs/batch16.yaml``."""
 
     weights: Path = DEFAULT_WEIGHTS
-    confidence: float = 0.35
+    confidence: float = 0.30
     iou: float = 0.5
     imgsz: int = 1280
     device: str | None = None  # None = CUDA if available, else CPU

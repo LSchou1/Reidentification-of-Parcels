@@ -357,9 +357,10 @@ Labels with only text (or with an unreadable code) are found from the print inst
 ### 4.6 Optional YOLO detectors ([yolo_detector.py](yolo_detector.py))
 To compare the Zivid barcode API and the heuristics above with machine learning, each stage can use the
 YOLOv8s-OBB model trained in `../model_training` (classes `barcode`, `label`, `parcel`; rotated boxes in the 2D image;
-weights `batch16-best.pt`). The model runs once per frame on the full-resolution BGR image (~20 ms on the GPU at
-1280 px); the stages only select its boxes by class and confidence. The default stays the 3D + heuristic + API
-pipeline.
+weights `batch16-best.pt`). The batch 16 and 24 checkpoints were retrained; batch 16 prediction confidence is now
+0.30 (previously 0.35), matching its validation-selected threshold. The optional detector uses the same 0.30 default.
+The model runs once per frame on the full-resolution BGR image (~20 ms on the GPU at 1280 px); the stages only select
+its boxes by class and confidence. The default stays the 3D + heuristic + API pipeline.
 
 | Stage | Option | Method |
 |---|---|---|
@@ -374,6 +375,9 @@ rescan (e.g. upscaled crops of `missed_by_sdk` boxes) would need an SDK that acc
 
 [compare_detectors.py](compare_detectors.py) runs presets of these options on the same frames and the same belt plane
 and scores the decoded values against `expected-barcodes.json`.
+
+The separate [`zxing_decode`](../zxing_decode/README.md) evaluation compares ZXing decoding of saved batch 16 barcode
+boxes with the Zivid API on the frozen test split. It does not change the live pipeline's barcode detector or decoder.
 
 ---
 

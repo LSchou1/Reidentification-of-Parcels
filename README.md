@@ -8,6 +8,8 @@ team can develop them independently.
 | --- | --- |
 | [model_training](model_training/README.md) | YOLO OBB training, annotation, validation, testing, detection, and Python/MATLAB analysis. |
 | [zivid_detection](zivid_detection/README.md) | Zivid 3D capture, parcel features, barcode detection and catalog matching. |
+| [zxing_decode](zxing_decode/README.md) | Standalone evaluation of saved YOLO barcode boxes with ZXing and the Zivid API. |
+| [features](features/README.md) | Experimental parcel and label measurements; these do not replace catalog matching. |
 | [examples](examples/README.md) | Standalone samples and reference code pieces. |
 
 Each module has its own README with setup instructions, commands and tests.
@@ -26,16 +28,22 @@ matching-replay details.
 model_training/     training module (models/ holds the published checkpoints)
 zivid_detection/    detection module (code, configs, tests, docs)
 examples/           standalone samples, not used by the modules
-data/               local only, ignored by Git (datasets, captures, results)
+features/           experimental parcel and label measurements
+zxing_decode/       standalone barcode comparison
+data/               local only, ignored by Git (datasets, captures, reports, results)
 ```
 
 ## Data policy
 
-Datasets, recordings, annotations, generated results, license files and
-secrets are never committed; keep them under the ignored `data/` folder and
-share them separately. The pretrained, batch 16 and batch 24 model weights are
-the exception and are included in `model_training/models/`. Notebooks are
-committed without saved outputs.
+Datasets, recordings, annotations, generated results, report exports, license
+files and secrets are never committed; keep them under the ignored `data/`
+folder and share them separately. The pretrained, batch 16 and batch 24 model
+weights are the exception and are included in `model_training/models/`.
+Notebooks are committed without saved outputs.
+
+The batch 16 and 24 report summaries and their original figures are stored
+locally under `data/reports/parent-upstream-20261206/`; they are not included
+in a fresh clone.
 
 ## Environments
 
