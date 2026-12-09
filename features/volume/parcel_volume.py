@@ -30,18 +30,18 @@ def getVolume(parcelContour, depthMap, frameForIntrinsics, distanceToConveyorInm
     # Get valid heights
     heights = depthMap[(mask == 1) & np.isfinite(depthMap)]
 
-    # Calculate mean height
-    meanHeight = np.mean(heights)
+    # Calculate median height
+    medianHeight = np.median(heights)
 
-    # Calculate pixel area at mean height
-    pixelDistance = distanceToConveyorInmm - meanHeight
+    # Calculate pixel area at median height
+    pixelDistance = distanceToConveyorInmm - medianHeight
     pixelArea = pixelDistance**2 / (focalX * focalY)
 
     # Calculate parcel area
     areaInmm2 = cv2.contourArea(parcelContour) * pixelArea
 
     # Calculate volume
-    volumeInmm3 = areaInmm2 * meanHeight
+    volumeInmm3 = areaInmm2 * medianHeight
     volumeIncm3 = volumeInmm3 / 1000.0
 
     return volumeIncm3

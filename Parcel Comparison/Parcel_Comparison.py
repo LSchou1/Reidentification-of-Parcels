@@ -190,8 +190,8 @@ class Parcel:
             for barcode2 in parcel2.barcodes:
                 if (barcode1.decoded == barcode2.decoded and barcode1.decoded != "blank"):
                     result = "match"
-                    return result
-
+                if (barcode1.decoded != barcode2.decoded and barcode1.decoded != "blank" and barcode2.decoded != "blank"):
+                    result = "no match"
         return result
 
     @staticmethod
@@ -240,6 +240,9 @@ class Parcel:
         if (barcodeResult == "match"):
             print("match due to barcode match")
             return "match"
+        elif (barcodeResult == "no match"):
+            print("no match due to barcode missmatch")
+            return "no match"
         elif (barcodeResult == "unknown"):
             print("no info gained from barcode")
 
