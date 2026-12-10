@@ -79,5 +79,58 @@
       "f1": 0.021536955457660302
     }
   ],
-  "image_count": 76
+  "image_count": 76,
+  "batches": {
+    "Single_label_up": {
+      "barcode": {
+        "tp": 94,
+        "fp": 9,
+        "fn": 3
+      },
+      "label": {
+        "tp": 119,
+        "fp": 11,
+        "fn": 26
+      },
+      "parcel": {
+        "tp": 132,
+        "fp": 1,
+        "fn": 1
+      }
+    },
+    "Single_label_down": {
+      "barcode": {
+        "tp": 16,
+        "fp": 3,
+        "fn": 0
+      },
+      "label": {
+        "tp": 3,
+        "fp": 1,
+        "fn": 3
+      },
+      "parcel": {
+        "tp": 175,
+        "fp": 2,
+        "fn": 3
+      }
+    },
+    "Overlap": {
+      "barcode": {
+        "tp": 121,
+        "fp": 9,
+        "fn": 11
+      },
+      "label": {
+        "tp": 139,
+        "fp": 4,
+        "fn": 5
+      },
+      "parcel": {
+        "tp": 162,
+        "fp": 11,
+        "fn": 18
+      }
+    }
+  }
 }
