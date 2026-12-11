@@ -20,7 +20,7 @@ from zivid.experimental.calibration import estimate_intrinsics
 
 def getParcelColor(parcelContour, image2D, listOfStickerCorners):
     # Convert image to LAB color space
-    imageLAB = cv2.cvtColor(image2D, cv2.cv2.COLOR_BGR2LAB)
+    imageLAB = cv2.cvtColor(image2D, cv2.COLOR_BGR2LAB)
 
     # Create mask for parcel
     parcelMask = np.zeros(image2D.shape[:2], dtype=np.uint8)
