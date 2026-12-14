@@ -148,125 +148,90 @@ comparison folder. Do not change another setting to compensate for a dark
 or bright variant: that brightness change is part of the result.
 
 Thirty moving frames are not necessarily 30 independent target presentations.
-At the default 0.2 s interval the belt travels 40 mm between capture starts. Use repeated
+The 0.2 s interval was requested, but saved frames were ~0.25 s apart (~50 mm of belt travel). Use repeated
 passes if needed; compare the same label/edge near the same image position and
 height. If too few matching views were captured, record the shortfall and repeat
 the condition in a new folder rather than cherry-picking unrelated good frames.
 
-## 4. Compare the raw PNGs
+## 4. Evaluate all captures
 
-Use the unannotated saved PNGs, not colour-corrected pipeline outputs. Keep the
-viewer, zoom (prefer 100%), interpolation and display settings identical; do
-not apply separate contrast/brightness normalization to each picture.
-
-Fill the local `data/zivid/experiments/camera_settings/results.csv`, one row per case and condition:
-
-- Record `run_order`, `usable_frames` and `target_roi`: target ID, image names,
-  crop coordinates, height and position. Use a preselected eligibility rule
-  (e.g. whole marked label in a fixed central region), not apparent image quality.
-- **Brightness/clipping:** use the same white-label and dark-patch regions.
-  Record lost highlight/shadow detail, not just which whole image looks brighter.
-- **Noise:** compare a uniform patch across the three static frames at the same
-  pixels; changing speckle is temporal noise, stationary texture is not. Three
-  frames give only a rough repeatability check, not a precise noise estimate.
-- **Sharpness/readability:** inspect the same fine print, barcode bars and edge
-  at representative heights. Record readable / eligible views and the evaluation
-  method. A darker noisy edge is not automatically motion blur.
-- **Blur:** use a sharp edge whose normal is along belt motion, at matching
-  height/position. With the same viewer's pixel ruler/profile, record its
-  light-to-dark transition width using the same endpoints for every image
-  (prefer a consistent 10%-90% intensity transition if the viewer supports it).
-  Put the median moving width in `blur_px`, plus range and matching static
-  widths in `notes`. Static widths include focus/optics; do not call their
-  simple subtraction an exact physical motion-blur measurement.
-- Record timing summaries below. Add warnings, rejected settings, missing
-  data, comparisons to baseline and pass/fail reasons in `notes` and `verdict`.
-  Blank fields are unmeasured, not zero; use `N/A` with a reason if unavailable.
-
-At 200 mm/s the nominal travel during the **colour exposure** is:
-
-| Exposure | Nominal travel |
-|---|---:|
-| 1500 us | 0.30 mm |
-| 3000 us | 0.60 mm |
-| 6000 us | 1.20 mm |
-
-This is `speed * exposure`, not measured blur, pixel width or total acquisition
-time. Aperture/gain affect brightness, noise and perceived detail, but do not
-shorten the exposure. Aperture also affects depth of field.
-
-## 5. Read measured timings without capturing again
-
-The installed SDK exposes timings on saved ZDFs. Run this read-only PowerShell
-snippet from the project root **after capturing**. Change `folder` and
-`expected_count` for each condition (3 for standstill, 30 for moving).
-It prints each frame's timings and summaries; copy the summaries to the worksheet.
-This is an offline SDK inspection command, not a new analysis script or camera
-connection. Zivid Studio must remain closed during subsequent live captures.
+Run from the project root **after capturing** (offline; no camera needed, but
+keep Zivid Studio closed if another capture is running):
 
 ```powershell
-@'
-from pathlib import Path
-from statistics import median
-import zivid
-
-folder = Path(r"data\zivid\experiments\camera_settings\captures\00-baseline\moving")
-expected_count = 30
-paths = sorted(folder.glob("*.zdf"))
-assert len(paths) == expected_count, f"Expected {expected_count} ZDFs, found {len(paths)}"
-acquisition_ms, capture_ms, throttling_ms = [], [], []
-with zivid.Application():
-    for path in paths:
-        with zivid.Frame(path) as frame:
-            metrics = frame.info.metrics
-            a = metrics.acquisition_time.total_seconds() * 1000
-            c = metrics.capture_time.total_seconds() * 1000
-            t = metrics.throttling_time.total_seconds() * 1000
-            assert a > 0 and c > 0 and t >= 0, f"Invalid timing metadata: {path}"
-            acquisition_ms.append(a)
-            capture_ms.append(c)
-            throttling_ms.append(t)
-            print(f"{path.name}: acquisition={a:.3f} capture={c:.3f} throttling={t:.3f} ms")
-print("acquisition_median_ms:", median(acquisition_ms))
-print("acquisition_max_ms:", max(acquisition_ms))
-print("capture_median_ms:", median(capture_ms))
-print("throttling_max_ms:", max(throttling_ms))
-'@ | .venv\Scripts\python.exe -
+.venv\Scripts\python.exe zivid_detection\experiments\camera_settings\evaluate_settings.py --rating-sheets --figures Report\Figures\test\camera_settings
 ```
 
-Use all complete frames for timing; `usable_frames` refers to eligible quality
-comparison views. Record any timing exclusions explicitly. If a file or metric
-cannot be read, keep the error and mark timing unavailable; do not replace it
-with exposure time or silently skip files.
+| Option | Default | Effect |
+|---|---|---|
+| `--root` | `data/zivid/experiments/camera_settings` | Folder holding `captures/` and `results.csv` |
+| `--output` | `ROOT/evaluation` | Where the CSVs and rating sheets are written |
+| `--reuse-zdf-results` | off | Reuse `per_frame.csv` instead of reopening every ZDF (the slow pass) |
+| `--rating-sheets` | off | Also write blind rating sheets |
+| `--figures DIR` | off | Also write the report figures (`acquisition_time.pdf`, `quality_vs_time.pdf`, `label_montage.png`) |
 
-- **Exposure time:** the programmed colour sensor exposure, not a stopwatch
-  measurement of the combined capture.
-- **Acquisition time:** SDK-reported acquisition duration for the saved combined
-  frame. The unchanged 3D acquisition and camera overhead also contribute.
-- **Capture time:** SDK-reported time including transfer and processing until
-  the data is ready; this is not just sensor exposure.
-- **Throttling time:** camera-enforced waits, included in acquisition time.
-  Brightness 2.5 is retained from baseline; SDK brightness above 1 can impose
-  duty-cycle limits. Record throttling rather than attributing it to exposure.
-- **Cadence/save time:** not measured by the metrics above. The 0.5 s interval,
-  queue pressure and disk-save duration must not be presented as acquisition.
+It reads every PNG/ZDF pair under `captures/<case>/<standstill|moving>/` and writes:
 
-## 6. Decide whether baseline is the local sweet spot
+- `evaluation/per_frame.csv`: per frame SDK timings (acquisition, capture,
+  throttling), clipping and Zivid barcode decodes/false candidates.
+- `evaluation/per_roi.csv`: per label/barcode/parcel region exposure, sharpness and
+  saturation, plus the region's image quadrant (TL/TR/BL/BR). YOLO only
+  finds where the labels, barcodes and parcels are, so the metrics measure paper
+  instead of the dark belt; every number comes from the pixels in those boxes.
+  Standstill reuses the YOLO boxes from the first baseline frame on every frame,
+  so each label is compared with itself; moving runs YOLO per frame and keeps only
+  objects fully inside the central belt band.
+- `evaluation/summary.csv`: one row per case and condition with medians,
+  bootstrap 95 % intervals and the verdict.
+- `results.csv`: the worksheet filled from the summary.
 
-1. Check baseline against its final repeat, separately for both conditions.
-   If their quality/timing drift is comparable to the variant differences,
-   the experiment is inconclusive; control the conditions and repeat.
-2. Reject cases that miss your predeclared readability, clipping, noise or blur
-   limits. Report the reason, not just an overall subjective ranking.
-3. Among acceptable cases, prefer the shortest measured acquisition time;
-   use measured blur and detail to assess any practically tied cases. Consider
-   median and worst observed acquisition time, not just one fastest frame.
-4. If 1500 us is faster and still passes quality limits, the current 3000 us
-   setting is **not** demonstrated to be the fastest acceptable choice.
-   If 1500 us fails quality while 6000 us adds blur/time without needed detail,
-   and neither aperture/gain neighbour improves the trade-off, that supports
-   the baseline as a local sweet spot.
-5. If measurements or acceptance limits are missing, say so instead of declaring
-   a winner. Even a clear result applies only to these targets, this camera,
-   lighting, working distance, speed and six neighbours: it is not proof of a
-   global optimum, and does not evaluate changing the 3D settings.
+Metrics:
+
+- **Clipping/over-exposure:** % of pixels at or above 250 (and at or below 5) inside labels and
+  parcels, plus the 99.5th luminance percentile on labels (highlight compression
+  shows here before pixels actually clip).
+- **Noise:** temporal SNR from the three pixel-aligned standstill frames
+  (pooled per-pixel variance).
+- **Sharpness:** gradient energy of each label; standstill uses the paired ratio
+  variant / baseline on identical boxes. Parcels were re-laid between moving
+  cases, so each moving label is divided by the baseline median of the same image
+  quadrant (position_sharpness_ratio); pooled moving sharpness mixes the setting
+  with how many labels landed in the sharper left half.
+- **Motion blur (`blur_px`):** R-B colour-channel shift on moving labels, found by
+  phase correlation of edge maps. It is ~0.15 px at standstill and grows with
+  exposure time while the belt moves.
+- **Readability:** Zivid barcode decodes per frame and undecodable candidates.
+- **Timing:** SDK `acquisition_time`, `capture_time` and `throttling_time` from
+  every ZDF (median and max). Exposure time is the programmed 2D exposure, not a
+  measurement; cadence/save time is not acquisition.
+
+### Blind rating (optional, by eye)
+
+With `--rating-sheets`, `evaluation/rating/` contains `sheet_NN.png` (the same
+label crop from every case, shuffled and coded A-H), `rating_sheet.csv` to fill
+in, and `rating_key_DO_NOT_OPEN_BEFORE_RATING.csv`. Rate every sheet before
+opening the key. Viewer, zoom (100 %) and display settings must stay the same for every sheet.
+
+## 5. Decide whether baseline is the local sweet spot
+
+The script applies this rule per condition and writes it to `verdict`:
+
+1. Baseline and its final repeat are `reference`. The baseline-vs-repeat
+   difference is the noise floor: no change smaller than it, or smaller than
+   5 % for the standstill and quadrant-matched moving sharpness ratios, counts against a variant. Check the
+   repeat yourself; if it drifts as much as the variants differ, repeat the run.
+2. A variant is `worse` if any of these holds:
+   - more than 1 % of a label's pixels are saturated;
+   - its 95 % interval for sharpness, colour-channel shift or barcode reads is
+     clear of baseline in the bad direction;
+   - it has more than twice as many undecodable barcode candidates.
+
+   Otherwise it is `not worse`.
+3. Each verdict ends with `faster`, `same time` or `slower` (median acquisition
+   time vs baseline, beyond the larger of the drift and 1 %). Among cases that
+   are not worse, the fastest wins.
+
+Baseline is supported as the local sweet spot when every faster neighbour is
+worse and every other neighbour is either worse or slower without a quality gain.
+The result applies only to these targets, this camera, lighting, working distance,
+speed and six neighbours. It is not a global optimum and does not test changes to the 3D settings.

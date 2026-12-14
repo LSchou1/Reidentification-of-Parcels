@@ -283,7 +283,13 @@ python compare_detectors.py --input ..\data\zivid\raw\Test-Captures-SpeedTest-St
 Use [the camera experiment guide](experiments/camera_settings/README.md) to compare the current colour settings with
 one step up/down in aperture, gain and exposure using `capture_sequence.py`. The folder contains seven complete
 settings files, commands for **3 standstill + 30 moving frames at 0.2 m/s** per case, a final baseline repeat,
-and a manual results worksheet. Captures and completed worksheets stay in ignored
+and a results worksheet. After capturing, `evaluate_settings.py` measures every frame and fills the worksheet:
+
+```
+..\.venv\Scripts\python.exe experiments\camera_settings\evaluate_settings.py --rating-sheets
+```
+
+Captures, evaluation output and completed worksheets stay in ignored
 `../data/zivid/experiments/camera_settings/`; 3D settings are unchanged.
 
 ## 8. Tests

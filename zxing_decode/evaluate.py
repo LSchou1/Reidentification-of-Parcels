@@ -196,16 +196,20 @@ def match_boxes(predictions, references):
     return {ref: pred for pred, ref, _ in match(ranked, references, MATCH_IOU, require_same=False)}
 
 
-def evaluate_image(sample, references, scanner, zdf_paths):
+def evaluate_image(sample, references, scanner, zdf_paths, *, compare_preprocessing=False):
     # Import the optional decoder only when a decoding run is requested.
-    from .decode import decode_barcode
+    from .decode import PREPROCESSING_METHODS, decode_barcode, decode_preprocessing
 
     image = read_pixels(sample["file"])
-    yolo = [
-        dict(box, **asdict(decode_barcode(image, box["points"])))
-        for box in sample["predictions"]
-    ]
-    predictions = {"yolo_zxing": yolo}
+    predictions: dict[str, list[dict]] = {"yolo_zxing": []}
+    if compare_preprocessing:
+        predictions.update((f"yolo_zxing_{method}", []) for method in PREPROCESSING_METHODS)
+    for box in sample["predictions"]:
+        corners = box["points"]
+        predictions["yolo_zxing"].append(dict(box, **asdict(decode_barcode(image, corners))))
+        if compare_preprocessing:
+            for method, result in decode_preprocessing(image, corners).items():
+                predictions[f"yolo_zxing_{method}"].append(dict(box, **asdict(result)))
     if scanner is not None:
         predictions["zivid_api"] = zivid_predictions(scanner, zdf_paths[sample["zdf_stem"]], image)
     return {
@@ -216,6 +220,83 @@ def evaluate_image(sample, references, scanner, zdf_paths):
             for name, boxes in predictions.items()
         },
     }
+
+
+def draw_comparison(image, methods):
+    """Draw each method's numbered boxes and decoded values on the same image."""
+    zxing_panel = (("yolo_zxing_combined", "YOLO + ZXing (combined)") if "yolo_zxing_combined" in methods
+                   else ("yolo_zxing", "YOLO + ZXing"))
+    panels = [
+        (title, methods[name]["predictions"])
+        for name, title in (zxing_panel, ("zivid_api", "Zivid API"))
+        if name in methods
+    ]
+    if not panels:
+        raise ValueError("No barcode methods to visualize.")
+
+    height, width = image.shape[:2]
+    panel_width = max(width, 960)
+    scale = max(0.8, min(1.5, panel_width / 1600))
+    header = int(82 * scale)
+    padding = int(12 * scale)
+    line_height = int(34 * scale)
+    rows = max(1, *(len(predictions) for _, predictions in panels))
+    panel_height = header + height + 2 * padding + rows * line_height
+    colors = {"decoded": (35, 220, 35), "unread": (30, 40, 255), "ambiguous": (0, 170, 255)}
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    thickness = max(1, round(2 * scale))
+    detail_scale = 0.75 * scale
+    result = []
+
+    for title, predictions in panels:
+        canvas = np.full((panel_height, panel_width, 3), 24, dtype=np.uint8)
+        canvas[header:header + height, :width] = image
+        photo = canvas[header:header + height, :width]
+        decoded = sum(prediction["status"] == "decoded" for prediction in predictions)
+        cv2.putText(canvas, f"{title}: {len(predictions)} found, {decoded} decoded",
+                    (padding, int(30 * scale)), font, scale, (255, 255, 255), thickness)
+        cv2.putText(canvas, "Green: decoded   Red: unread   Orange: ambiguous",
+                    (padding, int(62 * scale)), font, detail_scale, (255, 255, 255), thickness)
+        if not predictions:
+            cv2.putText(canvas, "No detections", (padding, header + height + padding + line_height),
+                        font, detail_scale, (255, 255, 255), thickness)
+
+        for index, prediction in enumerate(predictions, 1):
+            color = colors[prediction["status"]]
+            points = np.rint(np.asarray(prediction["points"]).reshape(4, 2)).astype(np.int32)
+            cv2.polylines(photo, [points], True, (0, 0, 0), thickness + 4)
+            cv2.polylines(photo, [points], True, color, thickness + 1)
+            x, y = points.min(axis=0)
+            x = max(0, min(int(x), width - int(60 * scale)))
+            y = min(height - 1, max(int(22 * scale), int(y) - 5))
+            label = f"#{index}"
+            cv2.putText(photo, label, (x, y), font, 0.8 * scale, (0, 0, 0), thickness + 3)
+            cv2.putText(photo, label, (x, y), font, 0.8 * scale, color, thickness)
+
+            parts = [label, prediction["status"]]
+            if prediction.get("kind"):
+                parts.append(prediction["kind"])
+            if "confidence" in prediction:
+                parts.append(f"confidence {prediction['confidence']:.2f}")
+            if prediction.get("format"):
+                parts.append(prediction["format"])
+            if prediction.get("text") is not None:
+                parts.append(ascii(prediction["text"]))
+            caption = " | ".join(parts)
+            max_chars = max(10, int((panel_width - 2 * padding) / (18 * detail_scale)))
+            if len(caption) > max_chars:
+                caption = caption[:max_chars - 3] + "..."
+            baseline = header + height + padding + index * line_height - int(6 * scale)
+            cv2.putText(canvas, caption, (padding, baseline), font, detail_scale, color, thickness)
+        result.append(canvas)
+    return np.hstack(result)
+
+
+def write_comparison_image(path, image, methods):
+    written, encoded = cv2.imencode(".jpg", draw_comparison(image, methods), [cv2.IMWRITE_JPEG_QUALITY, 92])
+    if not written:
+        raise OSError(f"Cannot encode barcode comparison image: {path}")
+    Path(path).write_bytes(encoded.tobytes())
 
 
 def ratio(number, total):
@@ -294,6 +375,8 @@ def main(argv=None):
     parser.add_argument("--zdf-root", type=Path, help="Local folder with the original Zivid captures")
     parser.add_argument("--references", type=Path, help="Optional references.json with independently verified readings")
     parser.add_argument("--pilot", metavar="TEST_PNG", help="Run the comparison on one exact frozen test filename")
+    parser.add_argument("--compare-preprocessing", action="store_true",
+                        help="Also test padded, deskewed, sharpened and combined ZXing reads on the same YOLO boxes")
     parser.add_argument("--output", type=Path, help="New folder under data/reports/zxing_decode/ (except for check-files)")
     args = parser.parse_args(argv)
     if args.mode != "check-files":
@@ -305,6 +388,8 @@ def main(argv=None):
             parser.error(str(error))
     if args.pilot and args.mode != "compare":
         parser.error("--pilot is only for a Zivid API comparison")
+    if args.compare_preprocessing and args.mode not in ("yolo-zxing", "compare"):
+        parser.error("--compare-preprocessing requires a decoding mode")
     if args.mode in ("check-files", "compare") and args.zdf_root is None:
         parser.error(f"{args.mode} requires --zdf-root")
 
@@ -331,7 +416,8 @@ def main(argv=None):
         zdf_paths = find_zdfs(args.zdf_root, images) if args.mode == "compare" else {}
         with open_scanner(zdf_paths) as scanner:
             frames = {
-                name: evaluate_image(sample, references[name], scanner, zdf_paths)
+                name: evaluate_image(sample, references[name], scanner, zdf_paths,
+                                     compare_preprocessing=args.compare_preprocessing)
                 for name, sample in images.items()
             }
         rows = summarize(frames)
@@ -349,7 +435,12 @@ def main(argv=None):
         "confidence": CONFIDENCE, "matching_iou": MATCH_IOU, "matching_geometry": "polygon_iou",
         "original_yolo_polygon_scores": scores(*REPORTED_COUNTS), "frames": frames,
     })
+    pictures = output / "images"
+    pictures.mkdir()
+    for name, frame in frames.items():
+        write_comparison_image(pictures / f"{Path(name).stem}.jpg", read_pixels(images[name]["file"]), frame["methods"])
     print(f"Evaluated {len(images)} image(s). Summary: {output / 'summary.csv'}")
+    print(f"Pictures: {pictures}")
 
 
 if __name__ == "__main__":
