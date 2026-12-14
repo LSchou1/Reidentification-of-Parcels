@@ -1,10 +1,27 @@
 from unittest.mock import patch
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 
 from features.avg_color_parcel.parcel_color import getParcelColor
 from features.squareness.parcel_squareness import getSquareness
+
+
+def test_prototype_barcode_comparison_checks_all_codes_before_rejecting():
+    path = Path(__file__).resolve().parents[2] / "Parcel Comparison" / "Parcel_Comparison.py"
+    spec = importlib.util.spec_from_file_location("prototype_comparison", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    def parcel(*codes):
+        return SimpleNamespace(barcodes=[SimpleNamespace(decoded=code) for code in codes])
+    compare = module.Parcel.compareParcelBarcodes
+    assert compare(parcel("shared", "other"), parcel("shared")) == "match"
+    assert compare(parcel("other", "shared"), parcel("shared")) == "match"
+    assert compare(parcel("one"), parcel("two")) == "no match"
+    assert compare(parcel("blank"), parcel("two")) == "unknown"
 
 
 def test_parcel_color_uses_supported_opencv_conversion_constant():

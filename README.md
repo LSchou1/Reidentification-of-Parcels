@@ -45,6 +45,12 @@ The batch 16 and 24 report summaries and their original figures are stored
 locally under `data/reports/parent-upstream-20261206/`; they are not included
 in a fresh clone.
 
+Parent main through `0ba66d9` is integrated. Its updated report assets are local
+under `data/reports/parent-upstream-20261214/`. The updated MATLAB live scripts
+in `rapport_analyse/` retain source without saved outputs; MATLAB execution
+requires the local report exports. Prototype median-volume and strict
+barcode-conflict changes do not change the production catalog's defaults.
+
 ## Environments
 
 Each module uses its own virtual environment, created from that module's

@@ -183,16 +183,11 @@ class Parcel:
     #retunere "match" hvis begge decoded barcodes er ens, retunerer "no match" hvis begge decoded er forskellige, retunerer "unknown" hvis kun 1 eller 0 pakker har en decoded
     @staticmethod
     def compareParcelBarcodes(parcel1, parcel2):
-        result = "unknown"
-
-        #checking decoded barcodes.
-        for barcode1 in parcel1.barcodes:
-            for barcode2 in parcel2.barcodes:
-                if (barcode1.decoded == barcode2.decoded and barcode1.decoded != "blank"):
-                    result = "match"
-                    return result
-
-        return result
+        codes1 = {barcode.decoded for barcode in parcel1.barcodes if barcode.decoded not in (None, "", "blank")}
+        codes2 = {barcode.decoded for barcode in parcel2.barcodes if barcode.decoded not in (None, "", "blank")}
+        if codes1 & codes2:
+            return "match"
+        return "no match" if codes1 and codes2 else "unknown"
 
     @staticmethod
     def compareParcelUniversalFeatures(parcel1, parcel2):
@@ -240,6 +235,9 @@ class Parcel:
         if (barcodeResult == "match"):
             print("match due to barcode match")
             return "match"
+        elif (barcodeResult == "no match"):
+            print("no match due to barcode missmatch")
+            return "no match"
         elif (barcodeResult == "unknown"):
             print("no info gained from barcode")
 
