@@ -64,6 +64,7 @@ from pathlib import Path
 import sys
 
 import numpy as np
+from passage_tracking import PassageTracker, TemporalConfig
 
 from yolo_detector import add_detector_arguments, detector_arguments, detector_options
 LONG_BARCODE = 8  # decoded values at least this long are treated as unique tracking numbers
@@ -445,11 +446,16 @@ class StoredParcel:
 class ParcelCatalog:
     """Stores each package once; every new sighting is matched against all stored sightings."""
 
-    def __init__(self, config: CompareConfig | None = None, max_age_s: float | None = None):
+    def __init__(self, config: CompareConfig | None = None, max_age_s: float | None = None,
+                 temporal: TemporalConfig | None = None):
         self.config = config or CompareConfig()
         self.max_age_s = max_age_s  # teammate's parcelMaxAge; None keeps everything
         self.parcels: list[StoredParcel] = []
         self._next_id = 1
+        self.temporal = temporal
+        self.passage_tracker = PassageTracker(temporal) if temporal is not None else None
+        self.passage_packages = {}
+        self.last_temporal_exclusions = []
 
     @property
     def files(self):
@@ -479,11 +485,47 @@ class ParcelCatalog:
                                    explanation="This frame is already present in the in-memory replay history.",
                                    frame=file)
             return results
+        if self.passage_tracker is not None:
+            passages = self.passage_tracker.assign(observations)
+            observations = [{**observation, "passage": passage}
+                            for observation, passage in zip(observations, passages)]
+        self.last_temporal_exclusions = []
+        continuing_owners = {self.passage_packages[observation["passage"]["id"]]: i
+                             for i, observation in enumerate(observations)
+                             if self.temporal is not None
+                             and observation["passage"]["id"] in self.passage_packages}
         scores = np.zeros((len(observations), len(self.parcels)))
         details = {}
         for i, observation in enumerate(observations):
             for j, stored in enumerate(self.parcels):
                 scores[i, j], details[i, j] = self.compare(observation, stored)
+                if self.temporal is not None:
+                    passage = observation["passage"]
+                    continuing = self.passage_packages.get(passage["id"])
+                    starts = [s.observation.get("passage", {}).get("started") for s in stored.sightings]
+                    starts = [datetime.fromisoformat(stamp) for stamp in starts if stamp]
+                    if not starts:
+                        raise ValueError("Temporal matching cannot extend a catalog without passage history")
+                    elapsed = (datetime.fromisoformat(passage["started"]) - max(starts)).total_seconds()
+                    rule = None
+                    holder = continuing_owners.get(stored.id)
+                    if holder is not None and holder != i:
+                        scores[i, j] = 0.0
+                        rule = "different active passage"
+                    elif continuing is not None:
+                        scores[i, j] = 1.0 if continuing == stored.id else 0.0
+                        rule = "continuous passage" if continuing == stored.id else "different active passage"
+                    elif elapsed < self.temporal.min_lap_s:
+                        scores[i, j] = 0.0
+                        rule = "temporal exclusion: passage before minimum lap time"
+                        self.last_temporal_exclusions.append({"parcel_index": i, "package": stored.id,
+                                                              "elapsed_s": elapsed})
+                    if rule is not None:
+                        details[i, j]["rule"] = rule
+                        details[i, j]["temporal"] = {"elapsed_s": elapsed, **passage}
+                        details[i, j]["breakdown"] = {"package": stored.id, "rule": rule,
+                                                     "confidence": float(scores[i, j]),
+                                                     "appearance": details[i, j]["breakdown"]}
         matched = {}
         if scores.size:
             # Only scores above the threshold take part, so a sub-threshold pairing never costs a real match.
@@ -522,6 +564,8 @@ class ParcelCatalog:
             stored.sightings.append(Sighting(file, i, observation.get("timestamp"),
                                              None if confidence is None else round(confidence, 3), reason, observation,
                                              breakdown))
+            if self.temporal is not None:
+                self.passage_packages[observation["passage"]["id"]] = stored.id
             results.append((stored.id, confidence, reason))
         self.remove_old_parcels()
         if diagnostics is not None and diagnostics.wants("matching"):
@@ -561,11 +605,16 @@ class ParcelCatalog:
         path.parent.mkdir(parents=True, exist_ok=True)
         data = {"config": asdict(self.config), "max_age_s": self.max_age_s, "next_id": self._next_id,
                 "parcels": [p.to_dict() for p in self.parcels]}
+        if self.temporal is not None:
+            data["temporal"] = self.temporal.to_dict()
         path.write_text(json.dumps(data, indent=1), encoding="utf-8")
 
     @classmethod
     def load(cls, path, config: CompareConfig | None = None):
         data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if data.get("temporal") is not None:
+            raise ValueError("Temporal catalogs are replay outputs; replay ordered features into a fresh catalog "
+                             "rather than extending without reconstructed passage state")
         catalog = cls(config or _config_from_dict(data.get("config", {})), data.get("max_age_s"))
         catalog._next_id = data.get("next_id", 1)
         for item in data["parcels"]:
@@ -740,7 +789,7 @@ class Dataset:
     """One test dataset from datasets.json, with every path resolved against the manifest's folder."""
     name: str
     input: Path
-    speed_mm_s: float
+    speed_mm_s: float | None
     empty_conveyor: Path | None  # required to run; None only so --list-datasets can show what is missing
     conveyor_transform: Path | None
     output_dir: Path
@@ -764,7 +813,8 @@ def load_datasets(manifest=DEFAULT_MANIFEST):
         if "input" not in merged:
             raise ValueError(f"Dataset {name!r} in {manifest} has no 'input' folder")
         root = path(merged.get("results_root", "Results-Catalog"))
-        datasets[name] = Dataset(name, path(merged["input"]), float(merged.get("speed_mm_s", 0)),
+        speed = merged.get("speed_mm_s", 0)
+        datasets[name] = Dataset(name, path(merged["input"]), None if speed is None else float(speed),
                                  path(merged.get("empty_conveyor")), path(merged.get("conveyor_transform")),
                                  root / name, root)
     return datasets
@@ -797,6 +847,9 @@ def clean_output_dir(output_dir, results_root):
 
 
 def _check_dataset(dataset):
+    if dataset.speed_mm_s is None:
+        raise ValueError(f"Dataset {dataset.name!r} requires a measured speed_mm_s in datasets.json "
+                         "or an explicit calibrated override in final_system_test.py")
     if not dataset.input.is_dir():
         raise ValueError(f"Input folder not found: {dataset.input}")
     record = ("record one with the same camera placement: python capture_sequence.py --count 1 --output-dir <folder>, "
@@ -922,7 +975,8 @@ def list_datasets(datasets):
         if dataset.speed_mm_s and dataset.conveyor_transform is not None:
             extras.append(dataset.conveyor_transform.name)
         frames = len(list(dataset.input.glob("*.zdf"))) if dataset.input.is_dir() else "missing"
-        print(f"{dataset.name:<16} {dataset.input.name:<36} {dataset.speed_mm_s:>5g} mm/s  {frames:>4} frame(s)"
+        speed = "UNKNOWN" if dataset.speed_mm_s is None else f"{dataset.speed_mm_s:g}"
+        print(f"{dataset.name:<16} {dataset.input.name:<36} {speed:>5} mm/s  {frames:>4} frame(s)"
               + (f"  ({', '.join(extras)})" if extras else ""))
 
 

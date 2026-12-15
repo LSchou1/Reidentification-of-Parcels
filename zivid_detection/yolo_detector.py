@@ -120,7 +120,7 @@ class DetectorOptions:
 
     parcel: str = "3d"  # "3d" (height map) or "yolo" (YOLO parcel boxes, measured in 3D)
     label: str = "heuristic"  # "heuristic" or "yolo"
-    barcode: str = "api"  # "api", "yolo" or "yolo-guided"
+    barcode: str = "api"  # "api", "yolo", "yolo-guided" or "hybrid"
     yolo: YoloConfig = YoloConfig()
 
     @property
@@ -139,9 +139,9 @@ def add_detector_arguments(parser, parcels=True):
                            help="Parcels from the 3D height map (default) or from YOLO parcel boxes, still measured in 3D")
     group.add_argument("--label-detector", choices=("heuristic", "yolo"), default="heuristic",
                        help="Labels from label edges/paper growth/text blocks (default) or YOLO label boxes")
-    group.add_argument("--barcode-detector", choices=("api", "yolo", "yolo-guided"), default="api",
+    group.add_argument("--barcode-detector", choices=("api", "yolo", "yolo-guided", "hybrid"), default="api",
                        help="Zivid barcode API (default), YOLO boxes only (not decoded), or the API decoding only "
-                       "inside YOLO barcode boxes")
+                       "inside YOLO barcode boxes; hybrid retains full-frame SDK decodes plus YOLO-only boxes")
     defaults = YoloConfig()
     group.add_argument("--yolo-weights", type=Path, default=defaults.weights,
                        help="YOLO OBB weights (default: ../model_training/models/batch16-best.pt)")

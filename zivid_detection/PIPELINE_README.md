@@ -9,6 +9,7 @@ re-identifies the same package across frames.
 | Triggered capture | [continuous_catalog.py](continuous_catalog.py) | Greyscale parcel trigger, then parallel PNG/ZDF recording for offline analysis |
 | Frame analysis | [parcel_pipeline.py](parcel_pipeline.py) | Parcels, labels and barcodes per frame → `features.jsonl` |
 | Re-identification | [parcel_catalog.py](parcel_catalog.py) | Matches each parcel to a known package or adds a new one |
+| Final-system replay | [final_system_test.py](final_system_test.py) | Independent-run baseline/temporal diagnostics; no accuracy claims without identity labels |
 
 Supporting modules: [parcel_features.py](parcel_features.py) (segmentation and measurement),
 [label_features.py](label_features.py) (labels, belt plane, 2D↔3D mapping), [barcode_scanner.py](barcode_scanner.py)
@@ -75,6 +76,37 @@ After recording, run the usual saved-frame catalog workflow with its own 3D empt
 The greyscale PNG is only for triggering; it does not replace the 3D belt-plane/guard calibration.
 The runner does not control the conveyor. The 0.5-second interval, trigger reliability and 30-second sustained
 throughput require hardware validation; terminal timing/backlog summaries expose whether saving keeps up.
+
+### Optional final-system passage matching
+
+The final-system runner reuses the analyzer and catalog, but starts a fresh
+catalog per recording run and writes unique local reports. Its default detectors
+are YOLO parcels/labels with hybrid full-frame Zivid decoding plus YOLO-only
+undecoded boxes. Production defaults are unchanged. Hybrid pairs detections by
+position and suppresses duplicate YOLO polygons at IoU >= 0.8; it never drops an
+SDK-only valid decode because YOLO missed it or invents a decode for a YOLO box.
+
+`passage_tracking.py` uses SDK timestamps and existing footprint centers to
+predict short-term motion with calibrated plane velocity. One-to-one,
+unambiguous associations preserve one passage across repeated frames.
+Competing associations within 10% of position tolerance are uncertain and
+competing old tracks are retired. Missing geometry or invalid timing fails
+temporal replay, rather than silently using appearance-only continuity.
+
+New passages are ineligible for an identity before the measured minimum lap
+interval from its most recent passage start. This veto precedes catalog
+assignment and decisive barcode matching; an older matching sighting cannot
+bypass it. A continued passage keeps its identity based on motion association
+(its reported confidence of 1 is a continuity decision, not measured accuracy).
+After the minimum interval, physical features/barcodes still decide. No
+arbitrary maximum lap time rejects a parcel that missed a lap or stopped.
+
+Timing is opt-in and requires measured minimum lap, maximum continuity gap,
+position tolerance and signed plane velocity. Live-Flow runs at 200 mm/s with
+a lap of about 185-189 s (`min_lap_s` 170). The two READMEs contain commands,
+prerequisites and the deferred labelled evaluation procedure. Catalog size,
+temporal eligibility and synthetic tests cannot prove real-data identity
+correctness; overlap and missed detections may still fragment passages.
 ---
 
 ## 0. Datasets and runs
@@ -364,7 +396,7 @@ its boxes by class and confidence. The default stays the 3D + heuristic + API pi
 
 | Stage | Option | Method |
 |---|---|---|
-| Parcels | `--parcel-detector yolo` | Each YOLO parcel box (most confident first) is mapped to the point-cloud grid. Inside it, the points above the height threshold and not already taken form one parcel (opening/closing, largest contour); the field-of-view check of 3.2 still marks partial parcels. Measurement (3.3) is unchanged, so touching parcels that the height map merges are split by the boxes. |
+| Parcels | `--parcel-detector yolo` | Each YOLO parcel box (most confident first) is mapped to the point-cloud grid. Isolated boxes expand by 30 image pixels before height segmentation to recover outlines clipped by a tight box. Expansion is disabled when box masks overlap or lie near the measured field-of-view edge, and it is clipped at other boxes. Inside the region, points above the existing height threshold and not already taken form one parcel (opening/closing, largest contour); the field-of-view check of 3.2 still marks partial parcels. Measurement (3.3) is unchanged. Touching parcels split only when YOLO provides separate boxes. |
 | Labels | `--label-detector yolo` | YOLO label boxes are the labels (`boundary: "yolo"`). A barcode joins the box containing its centre; decoded or YOLO codes outside every box get a barcode-only label (4.3, step 3). No text-only labels (4.4). Description and 3D measurement (4.5) are unchanged. |
 | Barcodes | `--barcode-detector yolo` | YOLO barcode boxes only (`geometry: "yolo"`, `source: "yolo"`), not decoded; side ratio ≥ 0.75 → `2d`, else `1d`. The SDK is not called. |
 | Barcodes | `--barcode-detector yolo-guided` | YOLO boxes (lower threshold, 0.2) are padded by 15 %. The SDK still searches the **whole** frame (SDK 2.19 accepts only a whole `Frame2D`, no crop), but only linear candidates centred in a box are decoded and only matrix codes centred in a box are kept. Each YOLO box is then `decoded` (an SDK code lies in it; `source: "zivid+yolo"`), `sdk_candidate_not_decoded` (an undecoded SDK candidate lies in it; the YOLO box replaces it) or `missed_by_sdk`. |

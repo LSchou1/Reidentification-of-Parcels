@@ -493,7 +493,7 @@ class DetectorConfig:
     min_surface_around: float = 0.6  # Minimum fraction of the ring around a text-only label that must be parcel surface (0..1).
 
 
-BARCODE_DETECTORS = ("api", "yolo", "yolo-guided")
+BARCODE_DETECTORS = ("api", "yolo", "yolo-guided", "hybrid")
 LABEL_DETECTORS = ("heuristic", "yolo")
 
 
@@ -501,7 +501,8 @@ class LabelDetector:
     """Labels and barcodes of one frame. Barcodes come from the Zivid barcode API via ``scanner``.
 
     ``barcode_detector``: "api" (Zivid SDK, default), "yolo" (YOLO boxes only, nothing decoded) or
-    "yolo-guided" (only SDK linear candidates inside padded YOLO barcode boxes are decoded, and only matrix
+    "hybrid" (full-frame SDK decodes plus YOLO-only boxes), or "yolo-guided"
+    (only SDK linear candidates inside padded YOLO barcode boxes are decoded, and only matrix
     codes inside them are kept). ``label_detector``: "heuristic" (label edges/paper growth/text blocks,
     default) or "yolo" (YOLO label boxes). The YOLO boxes are passed to ``detect_frame``/``detect``.
 
@@ -681,11 +682,16 @@ class LabelDetector:
         becomes an undecoded barcode (``geometry: yolo``) that may create a label, replacing an undecoded SDK
         candidate inside it. Guided status: decoded / sdk_candidate_not_decoded / missed_by_sdk.
         """
-        guided = self.barcode_detector == "yolo-guided"
+        guided = self.barcode_detector in ("yolo-guided", "hybrid")
         counts = dict.fromkeys(("decoded", "sdk_candidate_not_decoded", "missed_by_sdk"), 0)
         found = []
+        accepted_quads = []
         for detection in detections:
             region = _pad_quad(detection.corners_px, self.guided_padding)
+            if self.barcode_detector == "hybrid" and any(
+                    _quad_iou(quad, detection.corners_px) >= 0.8 for quad in accepted_quads):
+                continue
+            accepted_quads.append(detection.corners_px)
             match = next((b for b in barcodes if b.yolo_confidence is None and _point_in_quad(b.center_px, region)),
                          None)
             if match is not None:
@@ -710,6 +716,12 @@ class LabelDetector:
         self.summary = {"barcode_detector": self.barcode_detector, "yolo_barcodes": len(detections)}
         if guided:
             self.summary.update(counts, sdk_only=getattr(self.scanner, "skipped_outside_regions", 0))
+        if self.barcode_detector == "hybrid":
+            self.summary["sdk_only"] = sum(b.yolo_confidence is None for b in barcodes)
+            for barcode in barcodes:
+                record = self.candidates[barcode.candidate_id]
+                record["source"] = barcode.source
+                record["guided_status"] = barcode.guided_status or "sdk_only"
         return barcodes + found, unconfirmed
 
     def _yolo_labels(self, gray, paper_lab, ink, barcodes, unconfirmed, detections):
@@ -1179,6 +1191,13 @@ class LabelDetector:
 
 
 # --------------------------------------------------------------------------------------- helpers
+def _quad_iou(a, b):
+    a, b = np.asarray(a, np.float32), np.asarray(b, np.float32)
+    intersection, _ = cv2.intersectConvexConvex(a, b)
+    union = cv2.contourArea(a) + cv2.contourArea(b) - intersection
+    return intersection / union if union > 0 else 0.0
+
+
 def frame_2d_bgr(frame_2d):
     """Full-resolution sRGB BGR image of a ``zivid.Frame2D`` (same pixels as the PNG from capture_sequence.py)."""
     return cv2.cvtColor(frame_2d.image_bgra_srgb().copy_data(), cv2.COLOR_BGRA2BGR)

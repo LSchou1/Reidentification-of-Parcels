@@ -16,6 +16,17 @@ Each module has its own README with setup instructions, commands and tests.
 Run a module's commands from inside its folder. New modules get their own
 top-level folder and a row in the table above.
 
+Final-system offline diagnostics use Live-Flow by default (independent
+recording runs, YOLO parcels/labels and hybrid Zivid decoding). From
+`zivid_detection`, replay saved features with
+`python final_system_test.py --features ..\data\zivid\results\Final-Features\features.jsonl --mode baseline`.
+For calibrated timestamp matching across the back-to-back Live-Flow recordings, use
+`python final_system_test.py --features ..\data\zivid\results\Final-Features\features.jsonl --mode both --calibration ..\data\zivid\calibration\temporal.json --join-recordings`.
+Raw Live-Flow analysis uses 200 mm/s and the EmptyConveyor-RGB empty belt.
+Fresh reports go under ignored `data/zivid/results/Final-System/`.
+See the module README for calibration and evaluation; unlabelled replay does
+not measure identification accuracy.
+
 To inspect saved-frame pipeline steps without running or changing the catalog,
 use `python inspect_pipeline.py --input ..\data\zivid\raw\MyCapture.zdf --empty-conveyor ..\data\zivid\raw\MyEmptyBelt --workflow labels`
 from `zivid_detection`. The inspector writes a separate report under the ignored

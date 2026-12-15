@@ -6,6 +6,11 @@
     "results_root": "..\\data\\zivid\\results\\Results-Catalog"
   },
   "datasets": {
+    "Live-Flow": {
+      "input": "..\\data\\zivid\\raw\\Test-Captures-Live-Flow",
+      "speed_mm_s": 200,
+      "_comment": "Primary final-system recording. Belt speed 0.2 m/s and the default EmptyConveyor-RGB empty belt, as stated by the operator."
+    },
     "Standstill": {"input": "..\\data\\zivid\\raw\\Test-Captures-SpeedTest-Standstill", "speed_mm_s": 0},
     "VolumeData": {"input": "..\\data\\zivid\\raw\\Test-Captures-VolumeData", "speed_mm_s": 0},
     "SpeedTest-01ms": {"input": "..\\data\\zivid\\raw\\Test-Captures-SpeedTest-01ms", "speed_mm_s": 100},

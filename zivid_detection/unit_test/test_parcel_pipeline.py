@@ -175,6 +175,21 @@ class ParcelFeatureTests(unittest.TestCase):
             self.assertAlmostEqual(parcel.length_mm, 100, delta=5)
             self.assertAlmostEqual(parcel.width_mm, 80, delta=5)
 
+    def test_isolated_yolo_region_expands_but_overlapping_regions_do_not(self):
+        xyz, plane = scene([(80, 100, 80, 80, 40.0)])
+        tight = np.zeros(xyz.shape[:2], bool)
+        tight[95:145, 115:165] = True
+        expanded = extract_parcels(xyz, plane, regions=[tight], region_dilation_px=(15, 15))
+        self.assertEqual(len(expanded), 1)
+        self.assertAlmostEqual(expanded[0].length_mm, 80, delta=5)
+        self.assertAlmostEqual(expanded[0].width_mm, 80, delta=5)
+
+        overlapping_box = np.zeros(xyz.shape[:2], bool)
+        overlapping_box[130:175, 130:175] = True
+        not_expanded = extract_parcels(xyz, plane, regions=[tight, overlapping_box],
+                                       region_dilation_px=(15, 15))
+        self.assertEqual(not_expanded, [])
+
     def test_red_hue_wraps_around_and_grey_has_no_hue(self):
         image = np.zeros((10, 20, 3), np.uint8)
         image[:, :10] = cv2.cvtColor(np.uint8([[[2, 200, 200]]]), cv2.COLOR_HSV2BGR)  # hue 4 deg

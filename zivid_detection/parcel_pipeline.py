@@ -92,6 +92,9 @@ from parcel_features import (Parcel, ParcelConfig, background_mask, empty_belt_m
 from yolo_detector import DetectorOptions, YoloDetector, add_detector_arguments, detector_options, select
 
 
+_YOLO_OUTLINE_DILATION_IMAGE_PX = 30
+
+
 class StageTimings:
     """Optional frame-scoped stage measurements; nested stage totals must not be added together."""
 
@@ -324,22 +327,26 @@ class FrameAnalyzer:
         options, yolo_cfg = self.detectors, self.detectors.yolo
         detections = []
         if self.yolo is not None:
-            floor = min(yolo_cfg.confidence, yolo_cfg.guided_confidence) if options.barcode == "yolo-guided" \
+            floor = min(yolo_cfg.confidence, yolo_cfg.guided_confidence) if options.barcode in ("yolo-guided", "hybrid") \
                 else yolo_cfg.confidence
             with self.timings.measure("yolo_inference"):
                 detections = self.yolo.detect(bgr, floor)
         regions = None
+        region_dilation_px = (0, 0)
         if options.parcel == "yolo":
             regions = [mapping.mask_to_cloud(_fill_quad(bgr.shape, d.corners_px), xyz.shape)
                        for d in select(detections, "parcel", yolo_cfg.confidence)]
+            region_dilation_px = (round(_YOLO_OUTLINE_DILATION_IMAGE_PX / mapping.row_stride),
+                                  round(_YOLO_OUTLINE_DILATION_IMAGE_PX / mapping.col_stride))
         with self.timings.measure("parcel_extraction"):
             partial = []
             parcels = extract_parcels(xyz, plane, cloud_bgr, self.parcel_config, ignore_mask,
                                      heights=heights.astype(np.float32), color_lab=color_lab, partial=partial,
-                                     regions=regions, diagnostics=self.diagnostics)
+                                     regions=regions, diagnostics=self.diagnostics,
+                                     region_dilation_px=region_dilation_px)
 
         yolo_barcodes = () if options.barcode == "api" else select(
-            detections, "barcode", yolo_cfg.guided_confidence if options.barcode == "yolo-guided"
+            detections, "barcode", yolo_cfg.guided_confidence if options.barcode in ("yolo-guided", "hybrid")
             else yolo_cfg.confidence)
         yolo_labels = select(detections, "label", yolo_cfg.confidence) if options.label == "yolo" else ()
         with self.timings.measure("labels_total"):

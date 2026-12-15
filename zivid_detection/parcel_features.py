@@ -240,21 +240,54 @@ def get_parcel_contours(height_map, config: ParcelConfig | None = None, ignore_m
 
 
 def get_region_contours(height_map, regions, config: ParcelConfig | None = None, ignore_mask=None, partial=None,
-                        diagnostics=None):
+                        diagnostics=None, dilation_radius_px=(0, 0)):
     """Like ``get_parcel_contours``, but one parcel per region (e.g. a YOLO parcel box) instead of per blob.
 
     ``regions`` are bool masks in point-cloud resolution, most confident first. Each keeps only the cleaned
     points higher than ``min_height_mm`` inside it that no earlier region claimed, and its largest contour.
-    Touching parcels in separate regions therefore stay separate.
+    Isolated regions may be dilated to recover parcel edges clipped by a tight box; overlapping regions are not.
     """
     config = config or ParcelConfig()
+    row_radius, col_radius = dilation_radius_px
+    if row_radius < 0 or col_radius < 0:
+        raise ValueError("YOLO region dilation radii must be non-negative")
+    kernel = (cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * col_radius + 1, 2 * row_radius + 1))
+        if row_radius or col_radius else None)
     high = np.nan_to_num(height_map, nan=0.0) > config.min_height_mm
     if ignore_mask is not None:
         high &= ~ignore_mask
     taken = np.zeros(high.shape, bool)
     edge, profiles = _field_of_view(height_map, config) if len(regions) else (None, None)
+    edge_margin = (cv2.dilate(edge.astype(np.uint8), kernel) > 0
+                   if edge is not None and kernel is not None else edge)
+    region_union = np.logical_or.reduce(regions) if regions else np.zeros(high.shape, bool)
+    bounds = []
+    for region in regions:
+        rows, cols = np.nonzero(region)
+        bounds.append(None if not len(rows) else (rows.min(), rows.max() + 1, cols.min(), cols.max() + 1))
+    overlaps = [False] * len(regions)
+    for index, bounds_a in enumerate(bounds):
+        if bounds_a is None:
+            continue
+        for other_index in range(index + 1, len(regions)):
+            bounds_b = bounds[other_index]
+            if bounds_b is None:
+                continue
+            row_start, row_end = max(bounds_a[0], bounds_b[0]), min(bounds_a[1], bounds_b[1])
+            col_start, col_end = max(bounds_a[2], bounds_b[2]), min(bounds_a[3], bounds_b[3])
+            if (row_start < row_end and col_start < col_end
+                    and np.any(regions[index][row_start:row_end, col_start:col_end]
+                               & regions[other_index][row_start:row_end, col_start:col_end])):
+                overlaps[index] = overlaps[other_index] = True
     result = []
     for index, region in enumerate(regions):
+        expanded = False
+        if (kernel is not None and not overlaps[index]
+                and (edge_margin is None or not np.any(region & edge_margin))):
+            region = cv2.dilate(region.astype(np.uint8), kernel) > 0
+            region &= ~(region_union & ~regions[index])
+            expanded = True
         binary = (high & region & ~taken).astype(np.uint8) * 255
         binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((config.open_px, config.open_px), np.uint8))
         binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((config.close_px, config.close_px), np.uint8))
@@ -263,7 +296,8 @@ def get_region_contours(height_map, regions, config: ParcelConfig | None = None,
             diagnostics.record("parcels", "yolo_region_segmentation", image=binary,
                                status="completed" if contours else "no candidates",
                                explanation="Height mask restricted to this selected YOLO parcel region.",
-                               region=index, candidate_contours=len(contours))
+                               region=index, candidate_contours=len(contours), overlapping_box=overlaps[index],
+                               outline_expanded=expanded, dilation_radius_px=dilation_radius_px)
         if not contours:
             continue
         contour = max(contours, key=cv2.contourArea)
@@ -410,7 +444,8 @@ class PartialParcel:
 
 
 def extract_parcels(xyz, plane, color_img=None, config: ParcelConfig | None = None, ignore_mask=None,
-                    heights=None, color_lab=None, partial=None, regions=None, diagnostics=None):
+                    heights=None, color_lab=None, partial=None, regions=None, diagnostics=None,
+                    region_dilation_px=(0, 0)):
     """Find and measure parcels; optional frame-wide ``heights``/``color_lab`` avoid repeated conversions.
 
     ``color_img`` must be BGR aligned with the point cloud; supplied LAB must be its OpenCV 8-bit conversion.
@@ -427,7 +462,8 @@ def extract_parcels(xyz, plane, color_img=None, config: ParcelConfig | None = No
     parcels = []
     clipped = [] if partial is not None else None
     contours = (get_parcel_contours(heights, config, ignore_mask, clipped, diagnostics) if regions is None
-                else get_region_contours(heights, regions, config, ignore_mask, clipped, diagnostics))
+                else get_region_contours(heights, regions, config, ignore_mask, clipped, diagnostics,
+                                         region_dilation_px))
     for index, contour in enumerate(contours):
         mask = np.zeros(heights.shape, np.uint8)
         cv2.drawContours(mask, [contour], -1, 1, -1)
