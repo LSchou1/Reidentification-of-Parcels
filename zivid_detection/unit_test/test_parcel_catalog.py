@@ -133,9 +133,9 @@ class CompareTest(unittest.TestCase):
         b["on_parcel"] = {"offset_along_mm": 30, "offset_across_mm": 20, "angle_deg": 13}
         _, parts = label_similarity(a, b)
         self.assertNotIn("position", parts)
-        self.assertLess(parts["angle"], 0.01)
+        self.assertAlmostEqual(parts["angle"], np.exp(-0.5 * (13 / 9.48) ** 2))
 
-    def test_report_normalized_position_and_angle_tolerances(self):
+    def test_normalized_position_and_shortest_angle_tolerances(self):
         self.assertEqual(CompareConfig().label_position_tolerance, 0.0972)
         a = label(0, 0, angle=39)
         b = label(0, 0, angle=41)
@@ -144,9 +144,9 @@ class CompareTest(unittest.TestCase):
         _, parts = label_similarity(a, b)
         distance = np.hypot(0.30 - 0.36, 0.70 - 0.62) / np.sqrt(2)
         self.assertAlmostEqual(parts["position"], np.exp(-0.5 * (distance / 0.0972) ** 2))
-        self.assertAlmostEqual(parts["angle"], np.exp(-0.5))
+        self.assertAlmostEqual(parts["angle"], np.exp(-0.5 * (2 / 9.48) ** 2))
 
-        cfg = CompareConfig(label_angle_tolerance=1.0)
+        cfg = CompareConfig(label_angle_tolerance_deg=1.0)
         _, parts = label_similarity(label(0, 0, angle=89), label(0, 0, angle=-89), config=cfg)
         self.assertAlmostEqual(parts["angle"], np.exp(-2))
 

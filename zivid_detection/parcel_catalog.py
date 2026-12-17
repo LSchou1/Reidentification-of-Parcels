@@ -94,9 +94,9 @@ class CompareConfig:
         "angle": 1.0,
         "color": 1.0,
     })
-    label_size_tolerance: float = 0.05
-    label_position_tolerance: float = 0.0972
-    label_angle_tolerance: float = 0.05
+    label_size_tolerance: float = 0.1 # percentage
+    label_position_tolerance: float = 0.0972 # normalized
+    label_angle_tolerance_deg: float = 9.48
     label_color_tolerance: float = 5.0
 
 
@@ -166,9 +166,9 @@ def label_similarity(a: dict, b: dict, quarter_turns=0, config: CompareConfig | 
         parts["position"] = _gauss(distance, cfg.label_position_tolerance)
     angle_a, angle_b = pose_a.get("angle_deg"), pose_b.get("angle_deg")
     if angle_a is not None and angle_b is not None:
-        angle_a = (angle_a + 90) % 180 - 90
-        angle_b = (angle_b + 90 * quarter_turns + 90) % 180 - 90
-        parts["angle"] = _gauss(_relative_deviation(angle_a, angle_b), cfg.label_angle_tolerance)
+        angle_delta = angle_a - (angle_b + 90 * quarter_turns)
+        angle_gap_deg = abs((angle_delta + 90) % 180 - 90)
+        parts["angle"] = _gauss(angle_gap_deg, cfg.label_angle_tolerance_deg)
     return _weighted_score(parts, cfg.label_weights)
 
 
