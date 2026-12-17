@@ -1,7 +1,8 @@
 # Private assets and data format
 
-Git contains the published checkpoints and aggregate report files.
-Datasets, annotations, other checkpoints, ZIP bundles and full run reports stay local. Get the private assets separately from the project owner. Existing owners
+Git contains the published model checkpoints, not report exports.
+Datasets, annotations, report summaries, figures, other checkpoints, ZIP bundles
+and full run reports stay local. Get the private assets separately from the project owner. Existing owners
 can keep their asset folders where they are and pass `--data-root PATH`.
 Model weights are included in the module; the private asset folder does not need
 a `models/` directory. Paths below are relative to the repository root by default:
@@ -22,6 +23,12 @@ its `data.yaml`, `split.json`,
 just to move to a new computer.** The loader resolves paths at runtime without
 changing the frozen files or the model/dataset hashes in validation reports.
 New datasets store portable batch identities rather than source-machine paths.
+
+The upstream report summaries are kept under
+`data/reports/parent-upstream-20261206/analysis_files/`. The matching original
+figures and output-bearing MATLAB Live Scripts are stored in that same ignored
+report folder. The tracked MATLAB source scripts in `rapport_analyse/` read the
+local summaries and fail clearly when they are missing.
 
 For report reproduction, keep each experiment's complete directory, including
 `training/args.yaml`, `training/results.csv`, `training/matlab_training_map.csv`,

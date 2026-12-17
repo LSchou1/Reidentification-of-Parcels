@@ -64,6 +64,7 @@ from pathlib import Path
 import sys
 
 import numpy as np
+from passage_tracking import PassageTracker, TemporalConfig
 
 from yolo_detector import add_detector_arguments, detector_arguments, detector_options
 LONG_BARCODE = 8  # decoded values at least this long are treated as unique tracking numbers
@@ -120,11 +121,14 @@ class CompareConfig:
     square_ratio: float = 0.85  # width/length above this: the long axis may swap, so also try 90 deg turns
     # labels
     label_weights: dict = field(default_factory=lambda: {
-        "size": 1.0, "color": 1.0, "print": 1.0, "position": 1.0, "angle": 0.5, "barcode": 2.0})
+        "size": 1.0, "area": 1.0, "color": 1.0, "print": 1.0, "position": 1.0, "angle": 0.5, "barcode": 2.0,
+        "barcode_size": 1.0})
     label_size_tolerance_mm: float = 8.0  # plus 5 % of the label length
+    label_area_tolerance: float = 0.15  # on |log(label area ratio)|
+    barcode_size_tolerance_mm: float = 5.0  # on the length/height difference of the closest barcode
     label_color_tolerance: float = 12.0  # delta-E of the label paper
-    label_position_tolerance_mm: float = 30.0
-    label_angle_tolerance_deg: float = 12.0
+    label_position_tolerance: float = 0.0972  # 3 x 0.0324 standard deviation of normalized placement distances
+    label_angle_tolerance_deg: float = 13.0
     print_same_bits: int = 8  # dHash distance (of 64 bits) still counted as an identical print
     print_different_bits: int = 26  # distance from which the prints are unrelated
     min_label_pair: float = 0.35  # weaker label pairs are left unmatched
@@ -157,16 +161,25 @@ def _values(observation):
     return {b["text"] for b in _codes(observation) if b.get("text")}
 
 
+def _barcode_sizes(label):
+    """(short, long) side in mm of every measured barcode in a label, decoded or not."""
+    return [sorted((c["length_mm"], c["height_mm"])) for c in label.get("barcodes", [])
+            if c.get("length_mm") is not None and c.get("height_mm") is not None]
+
+
 def _rotate_pose(pose, quarter_turns):
     if pose is None:
         return None
-    x, y = pose["offset_along_mm"], pose["offset_across_mm"]
-    for _ in range(quarter_turns % 4):
-        x, y = -y, x
+    center_uv = pose.get("center_uv")
+    if center_uv is not None:
+        x, y = center_uv
+        for _ in range(quarter_turns % 4):
+            x, y = 1.0 - y, x
+        center_uv = [x, y]
     angle = pose.get("angle_deg")
     if angle is not None:
         angle = (angle + 90.0 * quarter_turns + 90.0) % 180.0 - 90.0
-    return {"offset_along_mm": x, "offset_across_mm": y, "angle_deg": angle}
+    return {"center_uv": center_uv, "angle_deg": angle}
 
 
 def label_similarity(a: dict, b: dict, quarter_turns=0, config: CompareConfig | None = None):
@@ -176,6 +189,13 @@ def label_similarity(a: dict, b: dict, quarter_turns=0, config: CompareConfig | 
     if a.get("length_mm") is not None and b.get("length_mm") is not None:
         difference = np.hypot(a["length_mm"] - b["length_mm"], a["width_mm"] - b["width_mm"])
         parts["size"] = _gauss(difference, cfg.label_size_tolerance_mm + 0.05 * max(a["length_mm"], b["length_mm"]))
+    if a.get("area_mm2") and b.get("area_mm2"):
+        parts["area"] = _gauss(_log_ratio(a["area_mm2"], b["area_mm2"]), cfg.label_area_tolerance)
+    sizes_a, sizes_b = _barcode_sizes(a), _barcode_sizes(b)
+    if sizes_a and sizes_b:
+        few, many = sorted((sizes_a, sizes_b), key=len)
+        parts["barcode_size"] = float(np.mean([max(_gauss(np.hypot(*np.subtract(s, t)), cfg.barcode_size_tolerance_mm)
+                                                   for t in many) for s in few]))
     if a.get("paper_lab") is not None and b.get("paper_lab") is not None:
         parts["color"] = _gauss(_delta_e(a["paper_lab"], b["paper_lab"]), cfg.label_color_tolerance)
     if a.get("dhash") and b.get("dhash"):
@@ -185,15 +205,17 @@ def label_similarity(a: dict, b: dict, quarter_turns=0, config: CompareConfig | 
                                        / (cfg.print_different_bits - cfg.print_same_bits), 0.0, 1.0))
     pose_a, pose_b = a.get("on_parcel"), _rotate_pose(b.get("on_parcel"), quarter_turns)
     if pose_a is not None and pose_b is not None:
-        difference = np.hypot(pose_a["offset_along_mm"] - pose_b["offset_along_mm"],
-                              pose_a["offset_across_mm"] - pose_b["offset_across_mm"])
-        parts["position"] = _gauss(difference, cfg.label_position_tolerance_mm)
-        if pose_a["angle_deg"] is not None and pose_b["angle_deg"] is not None:
+        center_a, center_b = pose_a.get("center_uv"), pose_b.get("center_uv")
+        if center_a is not None and center_b is not None:
+            difference = np.linalg.norm(np.asarray(center_a) - np.asarray(center_b)) / np.sqrt(2)
+            parts["position"] = _gauss(difference, cfg.label_position_tolerance)
+        if pose_a.get("angle_deg") is not None and pose_b.get("angle_deg") is not None:
             difference = abs((pose_a["angle_deg"] - pose_b["angle_deg"] + 90.0) % 180.0 - 90.0)
             parts["angle"] = _gauss(difference, cfg.label_angle_tolerance_deg)
     texts_a, texts_b = set(a.get("texts") or []), set(b.get("texts") or [])
     if texts_a and texts_b:
         parts["barcode"] = 1.0 if texts_a & texts_b else 0.0
+    parts = {name: score for name, score in parts.items() if cfg.label_weights[name] > 0}
     if not parts:
         return 0.0, parts
     weights = [cfg.label_weights[name] for name in parts]
@@ -224,6 +246,11 @@ def _dimension_tolerance(value, cfg):
     return cfg.dimension_tolerance_mm + cfg.dimension_tolerance_fraction * value
 
 
+def _same_face_up(a, b, cfg):
+    height_a, height_b = a.get("max_height_mm"), b.get("max_height_mm")
+    return bool(height_a and height_b and abs(height_a - height_b) <= _dimension_tolerance(max(height_a, height_b), cfg))
+
+
 def compare_identity(a: dict, b: dict, config: CompareConfig | None = None):
     """Stage 1: barcodes and labels. Returns a dict with
 
@@ -245,9 +272,7 @@ def compare_identity(a: dict, b: dict, config: CompareConfig | None = None):
 
     # Labels describe one face. As they can only raise the confidence, they are compared whenever both
     # sightings show some: labels on different faces simply do not pair up and give no boost.
-    height_a, height_b = a.get("max_height_mm"), b.get("max_height_mm")
-    result["same_face_up"] = bool(height_a and height_b and abs(height_a - height_b)
-                                  <= _dimension_tolerance(max(height_a, height_b), cfg))
+    result["same_face_up"] = _same_face_up(a, b, cfg)
     if not (a.get("labels") and b.get("labels")):
         return result
     features = result["features"]
@@ -261,14 +286,19 @@ def compare_identity(a: dict, b: dict, config: CompareConfig | None = None):
         if score > best[0]:
             best = (score, pairs, quarter_turns)
     features["labels"] = best[0]
-    result.update(score=float(np.average(list(features.values()),
-                                         weights=[cfg.identity_weights[name] for name in features])),
-                  label_pairs=[(i, j, round(s, 3)) for i, j, s in best[1]], turn_deg=90 * best[2])
+    active = {name: score for name, score in features.items() if cfg.identity_weights[name] > 0}
+    if active:
+        result.update(score=float(np.average(list(active.values()),
+                                             weights=[cfg.identity_weights[name] for name in active])),
+                      label_pairs=[(i, j, round(s, 3)) for i, j, s in best[1]], turn_deg=90 * best[2])
     return result
 
 
 def compare_physical(a: dict, b: dict, config: CompareConfig | None = None):
-    """Stage 2: colour, the three dimensions and volume. Returns (score, features, colour delta-E or None)."""
+    """Stage 2: colour, the three dimensions and volume.
+
+    Returns (score, features, colour delta-E or None).
+    """
     cfg = config or CompareConfig()
     features = {}
     color_delta_e = None
@@ -281,6 +311,7 @@ def compare_physical(a: dict, b: dict, config: CompareConfig | None = None):
         features["dimensions"] = _gauss(float(np.sqrt(np.mean(np.square(errors)))), 1.0)
     if a.get("volume_cm3") and b.get("volume_cm3"):
         features["volume"] = _gauss(_log_ratio(a["volume_cm3"], b["volume_cm3"]), cfg.volume_tolerance)
+    features = {name: score for name, score in features.items() if cfg.weights[name] > 0}
     if not features:
         return 0.0, features, color_delta_e
     weights = np.array([cfg.weights[name] for name in features])
@@ -445,11 +476,16 @@ class StoredParcel:
 class ParcelCatalog:
     """Stores each package once; every new sighting is matched against all stored sightings."""
 
-    def __init__(self, config: CompareConfig | None = None, max_age_s: float | None = None):
+    def __init__(self, config: CompareConfig | None = None, max_age_s: float | None = None,
+                 temporal: TemporalConfig | None = None):
         self.config = config or CompareConfig()
         self.max_age_s = max_age_s  # teammate's parcelMaxAge; None keeps everything
         self.parcels: list[StoredParcel] = []
         self._next_id = 1
+        self.temporal = temporal
+        self.passage_tracker = PassageTracker(temporal) if temporal is not None else None
+        self.passage_packages = {}
+        self.last_temporal_exclusions = []
 
     @property
     def files(self):
@@ -479,11 +515,47 @@ class ParcelCatalog:
                                    explanation="This frame is already present in the in-memory replay history.",
                                    frame=file)
             return results
+        if self.passage_tracker is not None:
+            passages = self.passage_tracker.assign(observations)
+            observations = [{**observation, "passage": passage}
+                            for observation, passage in zip(observations, passages)]
+        self.last_temporal_exclusions = []
+        continuing_owners = {self.passage_packages[observation["passage"]["id"]]: i
+                             for i, observation in enumerate(observations)
+                             if self.temporal is not None
+                             and observation["passage"]["id"] in self.passage_packages}
         scores = np.zeros((len(observations), len(self.parcels)))
         details = {}
         for i, observation in enumerate(observations):
             for j, stored in enumerate(self.parcels):
                 scores[i, j], details[i, j] = self.compare(observation, stored)
+                if self.temporal is not None:
+                    passage = observation["passage"]
+                    continuing = self.passage_packages.get(passage["id"])
+                    starts = [s.observation.get("passage", {}).get("started") for s in stored.sightings]
+                    starts = [datetime.fromisoformat(stamp) for stamp in starts if stamp]
+                    if not starts:
+                        raise ValueError("Temporal matching cannot extend a catalog without passage history")
+                    elapsed = (datetime.fromisoformat(passage["started"]) - max(starts)).total_seconds()
+                    rule = None
+                    holder = continuing_owners.get(stored.id)
+                    if holder is not None and holder != i:
+                        scores[i, j] = 0.0
+                        rule = "different active passage"
+                    elif continuing is not None:
+                        scores[i, j] = 1.0 if continuing == stored.id else 0.0
+                        rule = "continuous passage" if continuing == stored.id else "different active passage"
+                    elif elapsed < self.temporal.min_lap_s:
+                        scores[i, j] = 0.0
+                        rule = "temporal exclusion: passage before minimum lap time"
+                        self.last_temporal_exclusions.append({"parcel_index": i, "package": stored.id,
+                                                              "elapsed_s": elapsed})
+                    if rule is not None:
+                        details[i, j]["rule"] = rule
+                        details[i, j]["temporal"] = {"elapsed_s": elapsed, **passage}
+                        details[i, j]["breakdown"] = {"package": stored.id, "rule": rule,
+                                                     "confidence": float(scores[i, j]),
+                                                     "appearance": details[i, j]["breakdown"]}
         matched = {}
         if scores.size:
             # Only scores above the threshold take part, so a sub-threshold pairing never costs a real match.
@@ -522,6 +594,8 @@ class ParcelCatalog:
             stored.sightings.append(Sighting(file, i, observation.get("timestamp"),
                                              None if confidence is None else round(confidence, 3), reason, observation,
                                              breakdown))
+            if self.temporal is not None:
+                self.passage_packages[observation["passage"]["id"]] = stored.id
             results.append((stored.id, confidence, reason))
         self.remove_old_parcels()
         if diagnostics is not None and diagnostics.wants("matching"):
@@ -561,11 +635,16 @@ class ParcelCatalog:
         path.parent.mkdir(parents=True, exist_ok=True)
         data = {"config": asdict(self.config), "max_age_s": self.max_age_s, "next_id": self._next_id,
                 "parcels": [p.to_dict() for p in self.parcels]}
+        if self.temporal is not None:
+            data["temporal"] = self.temporal.to_dict()
         path.write_text(json.dumps(data, indent=1), encoding="utf-8")
 
     @classmethod
     def load(cls, path, config: CompareConfig | None = None):
         data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if data.get("temporal") is not None:
+            raise ValueError("Temporal catalogs are replay outputs; replay ordered features into a fresh catalog "
+                             "rather than extending without reconstructed passage state")
         catalog = cls(config or _config_from_dict(data.get("config", {})), data.get("max_age_s"))
         catalog._next_id = data.get("next_id", 1)
         for item in data["parcels"]:
@@ -740,7 +819,7 @@ class Dataset:
     """One test dataset from datasets.json, with every path resolved against the manifest's folder."""
     name: str
     input: Path
-    speed_mm_s: float
+    speed_mm_s: float | None
     empty_conveyor: Path | None  # required to run; None only so --list-datasets can show what is missing
     conveyor_transform: Path | None
     output_dir: Path
@@ -764,7 +843,8 @@ def load_datasets(manifest=DEFAULT_MANIFEST):
         if "input" not in merged:
             raise ValueError(f"Dataset {name!r} in {manifest} has no 'input' folder")
         root = path(merged.get("results_root", "Results-Catalog"))
-        datasets[name] = Dataset(name, path(merged["input"]), float(merged.get("speed_mm_s", 0)),
+        speed = merged.get("speed_mm_s", 0)
+        datasets[name] = Dataset(name, path(merged["input"]), None if speed is None else float(speed),
                                  path(merged.get("empty_conveyor")), path(merged.get("conveyor_transform")),
                                  root / name, root)
     return datasets
@@ -797,6 +877,9 @@ def clean_output_dir(output_dir, results_root):
 
 
 def _check_dataset(dataset):
+    if dataset.speed_mm_s is None:
+        raise ValueError(f"Dataset {dataset.name!r} requires a measured speed_mm_s in datasets.json "
+                         "or an explicit calibrated override in final_system_test.py")
     if not dataset.input.is_dir():
         raise ValueError(f"Input folder not found: {dataset.input}")
     record = ("record one with the same camera placement: python capture_sequence.py --count 1 --output-dir <folder>, "
@@ -922,7 +1005,8 @@ def list_datasets(datasets):
         if dataset.speed_mm_s and dataset.conveyor_transform is not None:
             extras.append(dataset.conveyor_transform.name)
         frames = len(list(dataset.input.glob("*.zdf"))) if dataset.input.is_dir() else "missing"
-        print(f"{dataset.name:<16} {dataset.input.name:<36} {dataset.speed_mm_s:>5g} mm/s  {frames:>4} frame(s)"
+        speed = "UNKNOWN" if dataset.speed_mm_s is None else f"{dataset.speed_mm_s:g}"
+        print(f"{dataset.name:<16} {dataset.input.name:<36} {speed:>5} mm/s  {frames:>4} frame(s)"
               + (f"  ({', '.join(extras)})" if extras else ""))
 
 

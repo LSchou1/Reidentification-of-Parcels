@@ -20,8 +20,8 @@ bokse, som også bruges direkte i polygon-IoU.
    [Zivid SDK](https://www.zivid.com/software-downloads) · [Licensvejledning](https://support.zivid.com/en/latest/camera/api-reference/zivid-software-licensing.html)
 
    ```powershell
-   py -3.12 -m venv .venv
-   $python = '.\.venv\Scripts\python.exe'
+   py -3.12 -m venv .\data\environments\zxing
+   $python = '.\data\environments\zxing\Scripts\python.exe'
    & $python -m pip install -r .\zxing_decode\requirements.txt zivid==2.19.0
    & $python -c "import zivid, zxingcpp, cv2; print('Python imports OK')"
    ```
@@ -51,21 +51,51 @@ bokse, som også bruges direkte i polygon-IoU.
 
    ```powershell
    $pair = Import-Csv .\test_pairs.csv | Select-Object -First 1
-   & $python -m zxing_decode.evaluate --zdf-root $zdfRoot --pilot $pair.test_png --output tmp/zxing_decode/pilot
-   & $python -m zxing_decode.evaluate --zdf-root $zdfRoot --output tmp/zxing_decode/comparison
+   & $python -m zxing_decode.evaluate --zdf-root $zdfRoot --pilot $pair.test_png --output data/reports/zxing_decode/pilot
+   & $python -m zxing_decode.evaluate --zdf-root $zdfRoot --output data/reports/zxing_decode/comparison
    ```
 
-   `summary.csv` og `details.json` ligger i den valgte outputmappe. Brug et
-   nyt mappenavn under `tmp/zxing_decode/`, når du gentager en kørsel.
+   `summary.csv`, `details.json` og billederne i `images/` ligger i den valgte
+   outputmappe. Sammenligningsbillederne viser YOLO + ZXing og Zivid API side om
+   side med nummererede barcode-bokse. Med `--mode yolo-zxing` vises kun YOLO +
+   ZXing. Grøn betyder afkodet, rød ikke afkodet og orange tvetydig; nummerlisten
+   under billedet viser status, format og afkodet værdi.
+   Lange værdier kan være forkortet i billedet og findes fuldt ud i `details.json`.
+   Billederne indeholder optagelser og barcode-værdier og skal beholdes lokalt.
+   Vælg en ny mappe under `data/reports/zxing_decode/` for hver kørsel;
+   eksisterende outputmapper overskrives ikke. Dette Python 3.12-miljø er adskilt
+   fra Zivid-pipelineens Python 3.13-miljø.
+
+## Sammenlign ZXing-forbehandling
+
+Brug de samme PNG-filer og gemte YOLO-bokse til at sammenligne afkodning uden
+nye optagelser. Tilføj `--compare-preprocessing` til sammenligningen med Zivid
+API, eller kør kun ZXing uden ZDF-filer:
+
+```powershell
+& $python -m zxing_decode.evaluate --mode yolo-zxing --compare-preprocessing --output data\reports\zxing_decode\preprocessing
+```
+
+`yolo_zxing` er den uændrede baseline. `padded` prøver en 40 % større crop
+uden maske. `deskew` retter boksen op, prøver 40 % og 75 % større crops
+og skalerer gråtone- og grønkanalen 3×. `sharpen` prøver de samme varianter
+med skarpere kontrast langs kanterne. `combined` samler de tre varianter uden
+baseline, tæller en læsning én gang pr. boks og markerer modstridende læsninger
+som tvetydige. Kun læsninger med centrum i den oprindelige YOLO-boks accepteres.
+
+Sammenlign `decoded_matched` og `decoded_unmatched` i `summary.csv` på rækkerne
+med `scenario=all` og `kind=all`. Summen viser antallet af afkodede bokse,
+ikke om teksten er korrekt. Billederne viser `combined`, mens resultaterne
+for alle varianter gemmes i `details.json`.
 
 ## Facit for afkodede værdier
 
-Kommandoen `python -m zxing_decode.evaluate --mode prepare --output tmp/zxing_decode/facit`
+Kommandoen `python -m zxing_decode.evaluate --mode prepare --output data/reports/zxing_decode/facit`
 genererer `test_pairs.csv` og `references.json`. Udfyld `kind` med `"1d"` eller
 `"2d"`, når typen kendes. Skriv en uafhængigt verificeret `text` som en streng,
 f.eks. `"00123456"`. Brug det trykte nummer eller en separat scanning som
 facit. Behold `null` for ukendte værdier, og lad hjørner og rækkefølge stå.
-Tilføj `--references tmp/zxing_decode/facit/references.json` til testkommandoen
+Tilføj `--references data/reports/zxing_decode/facit/references.json` til testkommandoen
 for at beregne korrektheden af de aflæste værdier. Uden facit viser testen
 detektionsscore og antal afkodninger.
 
@@ -96,5 +126,5 @@ forbliver en false positive, også når det giver en afkodet værdi.
   stor en del af datasættet der har facit. Tomme andele angiver en tom nævner.
 
 `details.json` indeholder boksene, prædiktionsmatch og aflæste værdier pr.
-forekomst. Behold denne fil og facitfilen lokalt under `tmp/`. Brug de aggregerede
+forekomst. Behold denne fil og facitfilen lokalt under `data/reports/`. Brug de aggregerede
 tal fra `summary.csv` i rapporten.

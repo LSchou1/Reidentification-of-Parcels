@@ -1,4 +1,4 @@
-"""Parcel areas in pixels and square millimetres."""
+"""Parcel footprint areas used for the minimum-area filter."""
 
 import cv2
 import numpy as np

@@ -4,10 +4,6 @@ import cv2
 import numpy as np
 
 
-def measure_parcel_center(parcel, xyz, inside):
-    parcel.center_xyz_mm = xyz[inside].mean(axis=0).tolist()
-
-
 def measure_footprint_center(parcel, origin, rect, cell):
     parcel.center_plane_mm = (origin + (np.asarray(rect[0]) + 0.5) * cell).tolist()
 

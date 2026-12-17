@@ -16,6 +16,9 @@ if os.path.exists(zivid_bin):
 import zivid
 from zivid.experimental.calibration import estimate_intrinsics
 
+from ..bounding_cube.parcel_bounding_cube import getBoundingCube
+from ..volume.parcel_volume import getVolume
+
 
 def getSquareness(parcelContour, depthMap, frameForIntrinsics, distanceToConveyorInmm):
     parcelVolume = getVolume(parcelContour, depthMap, frameForIntrinsics, distanceToConveyorInmm)
@@ -25,4 +28,3 @@ def getSquareness(parcelContour, depthMap, frameForIntrinsics, distanceToConveyo
     squareness = parcelVolume/boundingBoxVolume
 
     return squareness
-

@@ -13,13 +13,14 @@ import cv2
 import numpy as np
 
 from parcel_catalog import (CompareConfig, ParcelCatalog, clean_output_dir, compare_observations, find_dataset,
-                            list_datasets, load_datasets, main, parse_arguments, run_dataset, run_datasets)
+                            label_similarity, list_datasets, load_datasets, main, parse_arguments, run_dataset,
+                            run_datasets)
 
 
 def label(along, across, angle=0.0, size=(100.0, 70.0), lab=(240.0, 128.0, 128.0), texts=(), dhash="0f0f0f0f0f0f0f0f"):
     return {"length_mm": size[0], "width_mm": size[1], "paper_lab": list(lab), "dhash": dhash, "dhash_180": dhash,
             "texts": list(texts), "barcodes": [{"text": t} for t in texts],
-            "on_parcel": {"offset_along_mm": along, "offset_across_mm": across, "angle_deg": angle}}
+            "on_parcel": {"center_uv": [0.5 + along / 400, 0.5 + across / 250], "angle_deg": angle}}
 
 
 def parcel(labels, length=400.0, width=250.0, height=60.0, lab=(150.0, 128.0, 128.0)):
@@ -31,8 +32,8 @@ def parcel(labels, length=400.0, width=250.0, height=60.0, lab=(150.0, 128.0, 12
 def turned_180(observation):
     turned = copy.deepcopy(observation)
     for item in turned["labels"]:
-        item["on_parcel"]["offset_along_mm"] *= -1
-        item["on_parcel"]["offset_across_mm"] *= -1
+        u, v = item["on_parcel"]["center_uv"]
+        item["on_parcel"]["center_uv"] = [1.0 - u, 1.0 - v]
     return turned
 
 
@@ -41,9 +42,11 @@ class CompareTest(unittest.TestCase):
         a = parcel([label(80, 40), label(-120, -60, 90, (60, 60), (200, 120, 190))])
         self.assertGreater(compare_observations(a, turned_180(a))[0], 0.95)
         moved = copy.deepcopy(a)
-        moved["labels"][0]["on_parcel"].update(offset_along_mm=80, offset_across_mm=-40)  # mirrored corner
-        moved["labels"][1]["on_parcel"].update(offset_along_mm=120, offset_across_mm=-60)
-        self.assertLess(compare_observations(a, moved)[1]["features"]["labels"], 0.85)
+        moved["labels"][0]["on_parcel"]["center_uv"] = [0.7, 0.34]  # mirrored corner
+        moved["labels"][1]["on_parcel"]["center_uv"] = [0.8, 0.26]
+        matched_score = compare_observations(a, turned_180(a))[1]["features"]["labels"]
+        moved_score = compare_observations(a, moved)[1]["features"]["labels"]
+        self.assertLess(moved_score, matched_score)
 
     def test_tracking_numbers_decide_but_short_sort_codes_do_not(self):
         a = parcel([label(0, 0, texts=["12345678901234567890"])])
@@ -101,6 +104,60 @@ class CompareTest(unittest.TestCase):
             steps = details["breakdown"]["steps"]
             self.assertAlmostEqual(sum(step["change"] for step in steps), confidence, delta=0.01)
             self.assertAlmostEqual(details["breakdown"]["confidence"], confidence, delta=0.001)
+
+    def test_top_view_area_and_circumference_do_not_affect_comparison(self):
+        a = parcel([])
+        bulged = parcel([])
+        bulged.update(area_mm2=a["area_mm2"] * 1.4, circumference_mm=a["circumference_mm"] * 1.3)
+        confidence, details = compare_observations(a, bulged)
+        self.assertNotIn("area", details["features"])
+        self.assertNotIn("circumference", details["features"])
+        self.assertEqual(confidence, compare_observations(a, parcel([]))[0])
+        upright = parcel([], length=250, width=60, height=400)
+        self.assertNotIn("area", compare_observations(a, upright)[1]["features"])
+        old = {k: v for k, v in a.items() if k not in ("area_mm2", "circumference_mm")}  # older catalog entry
+        self.assertGreater(compare_observations(old, a)[0], 0.95)
+
+    def test_zero_weight_does_not_score_the_only_available_measurement(self):
+        observed = {"circumference_mm": 800, "max_height_mm": 60}
+        confidence, details = compare_observations(observed, observed)
+        self.assertEqual(confidence, 0)
+        self.assertEqual(details["features"], {})
+
+    def test_legacy_pose_without_fractions_skips_position_but_keeps_angle(self):
+        a = label(80, 40)
+        b = copy.deepcopy(a)
+        a["on_parcel"] = {"offset_along_mm": 80, "offset_across_mm": 40, "angle_deg": 0}
+        b["on_parcel"] = {"offset_along_mm": 30, "offset_across_mm": 20, "angle_deg": 13}
+        _, parts = label_similarity(a, b)
+        self.assertNotIn("position", parts)
+        self.assertGreater(parts["angle"], 0.5)
+
+    def test_report_normalized_position_and_angle_tolerances(self):
+        self.assertEqual(CompareConfig().label_position_tolerance, 0.0972)
+        a = label(0, 0, angle=0)
+        b = label(0, 0, angle=13)
+        a["on_parcel"]["center_uv"] = [0.30, 0.70]
+        b["on_parcel"]["center_uv"] = [0.36, 0.62]
+        _, parts = label_similarity(a, b)
+        distance = np.hypot(0.30 - 0.36, 0.70 - 0.62) / np.sqrt(2)
+        self.assertAlmostEqual(parts["position"], np.exp(-0.5 * (distance / 0.0972) ** 2))
+        self.assertAlmostEqual(parts["angle"], np.exp(-0.5))
+
+    def test_label_area_and_barcode_size_change_the_label_similarity(self):
+        def coded(size, area=7000.0):
+            item = label(0, 0)
+            item.update(area_mm2=area, barcodes=[{"text": None, "length_mm": size[0], "height_mm": size[1]}])
+            return item
+
+        same, parts = label_similarity(coded((60, 20)), coded((20.5, 60)))  # barcode measured turned
+        self.assertGreater(parts["barcode_size"], 0.95)
+        self.assertGreater(parts["area"], 0.95)
+        other, parts = label_similarity(coded((60, 20)), coded((80, 40), area=10000.0))
+        self.assertLess(parts["barcode_size"], 0.1)
+        self.assertLess(parts["area"], 0.2)
+        self.assertLess(other, same)
+        self.assertNotIn("barcode_size", label_similarity(label(0, 0), coded((60, 20)))[1])
 
 
 class CommandHelpTest(unittest.TestCase):

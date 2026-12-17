@@ -12,7 +12,9 @@ from uuid import uuid4
 import cv2
 import numpy as np
 
-from parcel_catalog import CompareConfig, ParcelCatalog, _config_from_dict, _same_file_key
+from feature_walkthrough import feature_walkthrough
+from parcel_catalog import ParcelCatalog, _config_from_dict, _same_file_key
+from passage_tracking import TemporalConfig
 from parcel_pipeline import draw_analysis, make_analyzer
 from pipeline_diagnostics import DiagnosticTrace, WORKFLOWS
 from yolo_detector import add_detector_arguments, detector_options
@@ -38,7 +40,8 @@ def parse_arguments(argv=None):
     parser.add_argument("--features", type=Path,
                         help="Ordered features.jsonl for read-only, in-memory matching replay")
     parser.add_argument("--catalog-settings", type=Path,
-                        help="Existing catalog JSON used only to read CompareConfig; its catalog state is ignored")
+                        help="Existing catalog JSON used only to read comparison/temporal settings; "
+                             "its catalog state is ignored")
     add_detector_arguments(parser)
     args = parser.parse_args(argv)
     if args.input.suffix.lower() != ".zdf":
@@ -103,9 +106,10 @@ def _matching_event(trace, features_path, frame_path, current_analysis, settings
     if target_record is None:
         raise ValueError(f"No record for {frame_path} in {features_path}")
 
-    config = CompareConfig() if settings_path is None else _config_from_dict(
-        json.loads(Path(settings_path).read_text(encoding="utf-8")).get("config", {}))
-    catalog = ParcelCatalog(config)
+    settings = {} if settings_path is None else json.loads(Path(settings_path).read_text(encoding="utf-8"))
+    config = _config_from_dict(settings.get("config", {}))
+    temporal = TemporalConfig(**settings["temporal"]) if settings.get("temporal") is not None else None
+    catalog = ParcelCatalog(config, temporal=temporal)
     result = []
     score_evidence = None
     package_ids = []
@@ -149,7 +153,7 @@ def _same_parcel_features(current, saved):
             return False
         for label_a, label_b in zip(labels_a, labels_b):
             if not _same_fields(label_a, label_b, (
-                    "boundary", "texts", "corners_px", "length_mm", "width_mm", "paper_lab", "ink_ratio",
+                    "boundary", "texts", "corners_px", "length_mm", "width_mm", "paper_lab",
                     "dhash", "dhash_180", "on_parcel")):
                 return False
             barcodes_a, barcodes_b = label_a.get("barcodes", []), label_b.get("barcodes", [])
@@ -233,6 +237,10 @@ def inspect(args):
                      explanation=f"{len(analysis.parcels)} whole parcel(s), {len(analysis.partial_parcels)} partial "
                                  f"parcel(s), {len(analysis.unassigned_labels)} unassigned label(s).")
         _matching_event(trace, args.features, args.input, analysis, args.catalog_settings)
+        compare = None if args.catalog_settings is None else _config_from_dict(
+            json.loads(args.catalog_settings.read_text(encoding="utf-8")).get("config", {}))
+        (folder / "features.md").write_text(
+            feature_walkthrough(analysis, analyzer.parcel_config, compare, args.detectors), encoding="utf-8")
     except Exception as error:
         trace.fail(error)
         trace.write(folder, _configuration(args, analyzer))

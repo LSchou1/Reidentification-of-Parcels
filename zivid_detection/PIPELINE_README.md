@@ -9,6 +9,7 @@ re-identifies the same package across frames.
 | Triggered capture | [continuous_catalog.py](continuous_catalog.py) | Greyscale parcel trigger, then parallel PNG/ZDF recording for offline analysis |
 | Frame analysis | [parcel_pipeline.py](parcel_pipeline.py) | Parcels, labels and barcodes per frame → `features.jsonl` |
 | Re-identification | [parcel_catalog.py](parcel_catalog.py) | Matches each parcel to a known package or adds a new one |
+| Final-system replay | [final_system_test.py](final_system_test.py) | Independent-run baseline/temporal diagnostics; no accuracy claims without identity labels |
 
 Supporting modules: [parcel_features.py](parcel_features.py) (segmentation and measurement),
 [label_features.py](label_features.py) (labels, belt plane, 2D↔3D mapping), [barcode_scanner.py](barcode_scanner.py)
@@ -75,6 +76,37 @@ After recording, run the usual saved-frame catalog workflow with its own 3D empt
 The greyscale PNG is only for triggering; it does not replace the 3D belt-plane/guard calibration.
 The runner does not control the conveyor. The 0.5-second interval, trigger reliability and 30-second sustained
 throughput require hardware validation; terminal timing/backlog summaries expose whether saving keeps up.
+
+### Optional final-system passage matching
+
+The final-system runner reuses the analyzer and catalog, but starts a fresh
+catalog per recording run and writes unique local reports. Its default detectors
+are YOLO parcels/labels with hybrid full-frame Zivid decoding plus YOLO-only
+undecoded boxes. Production defaults are unchanged. Hybrid pairs detections by
+position and suppresses duplicate YOLO polygons at IoU >= 0.8; it never drops an
+SDK-only valid decode because YOLO missed it or invents a decode for a YOLO box.
+
+`passage_tracking.py` uses SDK timestamps and existing footprint centers to
+predict short-term motion with calibrated plane velocity. One-to-one,
+unambiguous associations preserve one passage across repeated frames.
+Competing associations within 10% of position tolerance are uncertain and
+competing old tracks are retired. Missing geometry or invalid timing fails
+temporal replay, rather than silently using appearance-only continuity.
+
+New passages are ineligible for an identity before the measured minimum lap
+interval from its most recent passage start. This veto precedes catalog
+assignment and decisive barcode matching; an older matching sighting cannot
+bypass it. A continued passage keeps its identity based on motion association
+(its reported confidence of 1 is a continuity decision, not measured accuracy).
+After the minimum interval, physical features/barcodes still decide. No
+arbitrary maximum lap time rejects a parcel that missed a lap or stopped.
+
+Timing is opt-in and requires measured minimum lap, maximum continuity gap,
+position tolerance and signed plane velocity. Live-Flow runs at 200 mm/s with
+a lap of about 185-189 s (`min_lap_s` 170). The two READMEs contain commands,
+prerequisites and the deferred labelled evaluation procedure. Catalog size,
+temporal eligibility and synthetic tests cannot prove real-data identity
+correctness; overlap and missed detections may still fragment passages.
 ---
 
 ## 0. Datasets and runs
@@ -124,8 +156,12 @@ The plane is fitted **once, from the empty-belt capture** (`ConveyorPlane.fit_em
 The normal is oriented towards the camera, and the plane is stored as a rotation + centroid: `to_plane_coords` gives
 belt X/Y in mm and Z = height above the belt.
 
-**Ignore mask:** everything already more than 6 mm high on the empty belt (side guards, rails) is dilated by 7 px and
-cleared from every frame's parcel mask, so guards never become parcels or merge with a parcel touching them.
+**Ignore mask:** everything already more than 2 mm high on the empty belt (side guards, rails), plus pixels outside
+the belt's left/right boundaries, is dilated by 7 px and cleared from every frame's parcel mask. The boundaries are
+the first and last valid points within 2 mm of the plane in each row containing belt points. This excludes guards
+even where the empty capture has missing 3D returns; colour is not used. Interior missing-data holes are not masked
+just because they are missing, and rows without belt points retain only the raised-obstacle mask. Parcels extending
+beyond the calibrated belt boundaries are clipped by this mask.
 
 **Placement check:** nothing can be below the belt. If more than 5 % of a frame's points are more than 15 mm below the
 empty-belt plane (or the point cloud has another size), the camera has moved since the empty belt was recorded, and
@@ -191,7 +227,7 @@ smaller than the window; *closing* (dilate, then erode) fills holes and gaps sma
 use the same operations on the full-resolution 2D colour image instead.
 
 ### 3.1 Candidate shapes
-1. **Threshold:** points more than `min_height_mm` = 6 mm above the belt; the ignore mask (rails) is cleared.
+1. **Threshold:** points more than `min_height_mm` = 2 mm above the belt; the ignore mask (rails) is cleared.
 2. **Morphology:** opening with a 5×5 kernel removes isolated noise; closing with a 9×9 kernel fills small holes,
    such as missing points on shiny bags.
 3. **Contours:** `cv2.findContours` traces the border pixels of each connected white region of the mask; each outline
@@ -231,22 +267,22 @@ Only partial parcels with a visible area of at least 5,000 mm² are kept. The ar
 points in the belt plane.
 
 ### 3.3 Measuring a whole parcel (`measure_parcel`)
-Uses points inside the contour that are more than 6 mm high.
+Uses points inside the contour that are more than 2 mm high.
 
 - **Height:** the 99th percentile of all point heights (the top 1 % is skipped to ignore spikes). This is the height of
-  the parcel's highest part above the belt, so a tilted box reads taller than its own side length. Mean height and
-  3D centre are also stored, and the volume below uses every point's height.
-- **Highest point:** the maximum of a 5×5 median-filtered height map.
+  the parcel's highest part above the belt, so a tilted box reads taller than its own side length. The volume below
+  uses every point's height.
 - **Top view:** the points are projected into belt-plane coordinates and rasterised on a 2 mm grid, keeping the
   maximum height per cell, with a 3×3 closing.
-  - **Footprint:** the largest outline in the grid, filled → **area** and **circumference**.
+  - **Footprint:** the largest outline in the grid, filled. Its area is used only by the minimum-area filter; area and
+    circumference are not saved or compared.
   - **Length, width, orientation:** the smallest rectangle, at any angle, that contains the whole footprint
     (`cv2.minAreaRect`). It is computed exactly, not by trial and error: the smallest enclosing rectangle always has
     one side along an edge of the footprint's convex hull, so OpenCV only tests those few angles ("rotating
     calipers") and keeps the smallest. The orientation is the long side's angle in belt coordinates (−90° to 90°).
   - **Volume:** the sum over footprint cells of cell height × 4 mm². Empty cells (holes in the point cloud) get the
     parcel's median height.
-- **Colour:** the median LAB colour, plus HSV hue and saturation from pixels with saturation and value ≥ 40.
+- **Colour:** the mean LAB colour (refined to the material colour after label assignment, see §5).
 
 Parcels with a footprint under `min_area_mm2` = 5,000 mm² (about 7×7 cm) are dropped. Parcels are sorted top to bottom,
 then left to right, which gives their index P0, P1, … in a frame.
@@ -336,30 +372,32 @@ Labels with only text (or with an unreadable code) are found from the print inst
    - 1.5–50 % of it is print (not blank, not all print);
    - the paper is fairly light (L ≥ 110);
    - it stands out from the area just around it (contrast ≥ 18);
-   - with 3D data: the label lies on a parcel (≥ 90 % above 6 mm) and is mostly surrounded by parcel (≥ 60 %). This
+   - with 3D data: the label lies on a parcel (≥ 90 % above 2 mm) and is mostly surrounded by parcel (≥ 60 %). This
      stops a whole white parcel on the belt being taken as a label.
 4. **Merge:** if it covers labels already found, they are merged into one.
 
 ### 4.5 Label description and 3D measurement
-- **Paper colour:** the median LAB of non-ink pixels. Also stored: the ink ratio.
+- **Paper colour:** the mean LAB of all label pixels in the original image, including print.
 - **Print fingerprint:** a 64-bit difference hash (dHash) of the label rectified to 64 px high, stored for both 0° and
   180°, so a turned label still matches.
 - **Size in mm** (`_measure`):
   1. The label's 3D points get an SVD plane fit.
   2. A RANSAC homography maps image pixels to that plane.
   3. The label and barcode corners are mapped through it, which works even where edge points are missing.
-  - This gives length, width, area and 3D centre, and relative to the belt the height, tilt and orientation.
+  - This gives the label length, width, area, 3D centre and orientation on the belt, and each barcode's length and
+    height in mm.
 
 ### 4.6 Optional YOLO detectors ([yolo_detector.py](yolo_detector.py))
 To compare the Zivid barcode API and the heuristics above with machine learning, each stage can use the
 YOLOv8s-OBB model trained in `../model_training` (classes `barcode`, `label`, `parcel`; rotated boxes in the 2D image;
-weights `batch16-best.pt`). The model runs once per frame on the full-resolution BGR image (~20 ms on the GPU at
-1280 px); the stages only select its boxes by class and confidence. The default stays the 3D + heuristic + API
-pipeline.
+weights `batch16-best.pt`). The batch 16 and 24 checkpoints were retrained; batch 16 prediction confidence is now
+0.30 (previously 0.35), matching its validation-selected threshold. The optional detector uses the same 0.30 default.
+The model runs once per frame on the full-resolution BGR image (~20 ms on the GPU at 1280 px); the stages only select
+its boxes by class and confidence. The default stays the 3D + heuristic + API pipeline.
 
 | Stage | Option | Method |
 |---|---|---|
-| Parcels | `--parcel-detector yolo` | Each YOLO parcel box (most confident first) is mapped to the point-cloud grid. Inside it, the points above the height threshold and not already taken form one parcel (opening/closing, largest contour); the field-of-view check of 3.2 still marks partial parcels. Measurement (3.3) is unchanged, so touching parcels that the height map merges are split by the boxes. |
+| Parcels | `--parcel-detector yolo` | Each YOLO parcel box (most confident first) is mapped to the point-cloud grid. Isolated boxes expand by 30 image pixels before height segmentation to recover outlines clipped by a tight box. Expansion is disabled when box masks overlap or lie near the measured field-of-view edge, and it is clipped at other boxes. Inside the region, points above the existing height threshold and not already taken form one parcel (opening/closing, largest contour); the field-of-view check of 3.2 still marks partial parcels. Measurement (3.3) is unchanged. Touching parcels split only when YOLO provides separate boxes. |
 | Labels | `--label-detector yolo` | YOLO label boxes are the labels (`boundary: "yolo"`). A barcode joins the box containing its centre; decoded or YOLO codes outside every box get a barcode-only label (4.3, step 3). No text-only labels (4.4). Description and 3D measurement (4.5) are unchanged. |
 | Barcodes | `--barcode-detector yolo` | YOLO barcode boxes only (`geometry: "yolo"`, `source: "yolo"`), not decoded; side ratio ≥ 0.75 → `2d`, else `1d`. The SDK is not called. |
 | Barcodes | `--barcode-detector yolo-guided` | YOLO boxes (lower threshold, 0.2) are padded by 15 %. The SDK still searches the **whole** frame (SDK 2.19 accepts only a whole `Frame2D`, no crop), but only linear candidates centred in a box are decoded and only matrix codes centred in a box are kept. Each YOLO box is then `decoded` (an SDK code lies in it; `source: "zivid+yolo"`), `sdk_candidate_not_decoded` (an undecoded SDK candidate lies in it; the YOLO box replaces it) or `missed_by_sdk`. |
@@ -371,21 +409,22 @@ rescan (e.g. upscaled crops of `missed_by_sdk` boxes) would need an SDK that acc
 [compare_detectors.py](compare_detectors.py) runs presets of these options on the same frames and the same belt plane
 and scores the decoded values against `expected-barcodes.json`.
 
+The separate [`zxing_decode`](../zxing_decode/README.md) evaluation compares ZXing decoding of saved batch 16 barcode
+boxes with the Zivid API on the frozen test split. It does not change the live pipeline's barcode detector or decoder.
+
 ---
 
 ## 5. Frame assembly ([parcel_pipeline.py](parcel_pipeline.py), `FrameAnalyzer.analyze`)
 
 - **Label → parcel:** each label mask is mapped to the point-cloud grid; the parcel with the largest overlap gets it.
   Labels with no overlap are stored as `unassigned_labels`.
-- **Label pose on the parcel** (`label_pose_on_parcel`): the label centre offset along and across the parcel's long
-  axis in mm, plus its angle relative to that axis. This doesn't depend on where the parcel lies; a 180° turn negates
-  the offsets, which the matcher handles.
-- **Material colour** (`material_color`): the parcel's median LAB colour without:
-  - its labels (dilated 5×5);
-  - white paper (L ≥ 204 and |a|, |b| ≤ 12), which also covers undetected labels and glare.
-
-  At least 25 % of the parcel must remain; otherwise the labels are kept and only paper is removed, and failing that
-  the whole-parcel colour is kept. This way a box looks the same with or without its label showing.
+- **Label pose on the parcel** (`label_placement_on_parcel`): the label centre is mapped from image pixels to the
+  point-cloud grid and stored as `center_uv` fractions of the parcel's 2D minimum-area rectangle. The angle remains
+  relative to the parcel orientation in conveyor XY. During comparison the fractions rotate about `[0.5, 0.5]`.
+  This legacy 2D placement is perspective-dependent; catalog entries without `center_uv` skip the position score.
+- **Material colour** (`material_color`): the parcel's mean LAB colour without assigned label masks (dilated 5×5).
+  White/grey pixels, undetected labels and glare are retained. At least 25 % of the parcel must remain after detected
+  label removal; otherwise the initial whole-parcel mean is kept.
 - **Output:** one JSON line per frame in `features.jsonl`: `file`, `timestamp`, `parcels`, `partial_parcels`,
   `unassigned_labels`, `color_correction`, and `detectors` when a YOLO option is used (methods, weights SHA-256,
   thresholds, inference time, guided counts). With `--debug`, every barcode result is printed, and candidate images
@@ -399,7 +438,7 @@ and scores the decoded values against `expected-barcodes.json`.
 
 | Colour | Meaning |
 |---|---|
-| Magenta | Parcels, with dimensions, volume and highest point |
+| Magenta | Parcels, with dimensions and volume |
 | Green | Labels |
 | Orange / red | Barcodes |
 | Grey | Partial parcels, labelled `partial (side)` |
@@ -426,7 +465,9 @@ Each feature gives a similarity `exp(−½ (difference / tolerance)²)`: 0.61 at
 | Volume | \|log(volume ratio)\| | 0.2 (about 20 %) | 6 |
 
 - **Combining:** a weighted *geometric* mean, so one feature that clearly disagrees pulls the score down.
+  A weight of zero disables a comparison term; it cannot contribute when it is the only available measurement.
 - **Sorted dimensions:** a parcel standing upright still matches itself lying down.
+- **Same face up:** the two max heights are reported as metadata when they agree within the dimension tolerance.
 
 **Label boost:** labels can only raise the score.
 - **Pairing:** labels are paired one-to-one (Hungarian assignment). Each pair is scored on:
@@ -434,11 +475,13 @@ Each feature gives a similarity `exp(−½ (difference / tolerance)²)`: 0.61 at
   | Feature | Tolerance | Weight |
   |---|---|---|
   | Size | 8 mm + 5 % | 1 |
+  | Area | \|log(area ratio)\| 0.15 | 1 |
   | Paper colour | ΔE 12 | 1 |
   | Print (dHash) | 8 bits = identical, 26 bits = unrelated | 1 |
-  | Position on the parcel | 30 mm | 1 |
-  | Angle | 12° | 0.5 |
+  | Position on the parcel | Euclidean `center_uv` distance / √2; 0.0972 (3 × 0.0324 standard deviation) | 1 |
+  | Angle | 13° | 0.5 |
   | Shared code | — | 2 |
+  | Barcode size (sorted length/height of the closest barcode, decoded or not) | 5 mm | 1 |
 
 - **Turns:** the parcel is tried turned by 0° and 180°, plus 90° and 270° if width/length > 0.85.
 - **Weak pairs:** pairs under 0.35 are dropped.

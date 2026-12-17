@@ -1,8 +1,6 @@
-"""Image, conveyor and parcel-relative label orientation."""
+"""Image and conveyor label orientation."""
 
 import numpy as np
-
-from .helpers import label_angle_on_parcel as label_angle_on_parcel
 
 
 def _quad_angle_deg(quad):

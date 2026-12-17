@@ -19,6 +19,11 @@ class FakeObb:
 
 
 class YoloAdapterTests(unittest.TestCase):
+    def test_catalog_forwards_hybrid_mode(self):
+        with patch("importlib.util.find_spec", return_value=object()):
+            options = catalog_arguments(["--dataset", "Live-Flow", "--barcode-detector", "hybrid"])
+        self.assertIn("hybrid", _forwarded_arguments(options))
+
     def test_obb_result_becomes_class_named_quads_and_select_sorts_by_confidence(self):
         quads = np.arange(24, dtype=np.float32).reshape(3, 4, 2)
         result = SimpleNamespace(names={0: "barcode", 1: "label", 2: "parcel"},

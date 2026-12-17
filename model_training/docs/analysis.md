@@ -2,11 +2,12 @@
 
 ## Final results used in the report
 
-Open the report's saved Live Scripts and figures in `rapport_analyse/`. To
-regenerate the validation plots with the bundled results, run
-`rapport_analyse/plot_obb_validation.m` in MATLAB R2025a.
+Run the output-free MATLAB scripts in `rapport_analyse/` to regenerate the
+validation plots and test metrics. Both scripts read the local report data below
+and stop with an error if it is missing. The original figures and output-bearing
+Live Scripts are preserved locally alongside the report data, not in Git.
 
-| Report section | Bundled data under `model_training/analysis_files/` |
+| Report section | Local data under `data/reports/parent-upstream-20261206/analysis_files/` |
 | --- | --- |
 | Training and validation | Batch 16 and batch 24 each contain 50 epochs. The loss plots use `training/results.csv`; the mAP plot uses `training/matlab_training_map.csv`. The chosen batch 16 threshold and grid are in `batch16/val/`. |
 | Test | `batch16/test/analysis.json` contains aggregate results for 76 test images at confidence 0.30 and polygon IoU 0.50. |
@@ -18,7 +19,7 @@ on validation. The validation and test summaries include SHA-256 identities for
 the checkpoint and dataset manifest. See [published checkpoints](../models/README.md)
 for the model files.
 
-The shared report contains aggregate metrics and figures. The original images,
+The local report contains aggregate metrics and figures. The original images,
 annotations, per-image detections, full experiment logs and intermediate
 checkpoints are local.
 

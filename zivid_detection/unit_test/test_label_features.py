@@ -110,6 +110,9 @@ def synthetic_scene(text="PKG-12345", label=True, angle=6.0):
 
 
 class SyntheticLabelTests(unittest.TestCase):
+    def test_label_surface_height_threshold_is_two_mm(self):
+        self.assertEqual(DetectorConfig().min_surface_height_mm, 2.0)
+
     def detect(self, image, xyz, observations=(), detector=None):
         return (detector or LabelDetector()).detect(image, list(observations), xyz=xyz, plane=BELT_PLANE)
 
@@ -122,8 +125,7 @@ class SyntheticLabelTests(unittest.TestCase):
         self.assertAlmostEqual(label.length_mm, 300 * PIXEL_PITCH_MM, delta=6)
         self.assertAlmostEqual(label.width_mm, 200 * PIXEL_PITCH_MM, delta=6)
         self.assertAlmostEqual(label.area_mm2, 150 * 100, delta=1500)
-        self.assertAlmostEqual(label.height_above_conveyor_mm, PARCEL_HEIGHT_MM, delta=2)
-        self.assertLess(label.tilt_deg, 2)
+        self.assertAlmostEqual(BELT_PLANE.heights(label.center_xyz_mm), PARCEL_HEIGHT_MM, delta=2)
         self.assertAlmostEqual(abs(label.orientation_deg), 6.0, delta=2)
         barcode = label.barcodes[0]
         self.assertEqual(barcode.format, "Code128")
@@ -293,6 +295,40 @@ def yolo_box(cls, x0, y0, x1, y1, confidence=0.9):
 
 
 class YoloModeTests(unittest.TestCase):
+    def test_hybrid_retains_sdk_only_decodes_and_deduplicates_spatial_boxes(self):
+        from unittest.mock import Mock
+
+        image, _ = synthetic_scene()
+        observation = code_observation()
+        outside = BarcodeObservation("1d", (880, 700, 80, 40), observation.text, "Code128")
+        detector = LabelDetector(barcode_detector="hybrid", label_detector="yolo")
+        x, y, width, height = observation.box_px
+        box = yolo_box("barcode", x, y, x + width, y + height)
+        detector.scanner = Mock()
+        detector.scanner.skipped_outside_regions = 0
+        labels = detector.detect(image, [observation, outside],
+                                 yolo_barcodes=[box, box, yolo_box("barcode", 400, 300, 480, 340)])
+        codes = [code for label in labels for code in label.barcodes]
+        self.assertEqual(len(codes), 3)
+        self.assertEqual(sum(code.decoded for code in codes), 2)
+        self.assertEqual(detector.summary["sdk_only"], 1)
+        self.assertEqual(detector.summary["decoded"], 1)
+        self.assertEqual(detector.summary["missed_by_sdk"], 1)
+        self.assertEqual(next(code for code in codes if code.source == "yolo").text, None)
+        self.assertEqual(sum(row.get("source") == "zivid+yolo" for row in detector.candidates), 1)
+
+    def test_hybrid_does_not_restrict_full_frame_sdk_scan(self):
+        from unittest.mock import Mock, patch
+
+        detector = LabelDetector(barcode_detector="hybrid")
+        detector.scanner = Mock()
+        detector.scanner.scan.return_value = []
+        image = np.zeros((10, 10, 3), np.uint8)
+        with patch("label_features.require_frame_2d", return_value="frame2d"), \
+                patch.object(detector, "detect", return_value=[]):
+            detector.detect_frame(Mock(), xyz=np.zeros((5, 5, 3)), bgr=image)
+        detector.scanner.scan.assert_called_once_with("frame2d")
+
     def test_guided_mode_reports_decoded_undecoded_and_missed_yolo_boxes(self):
         image, xyz = synthetic_scene()
         undecoded = BarcodeObservation("1d", (400, 300, 80, 30))
@@ -320,7 +356,7 @@ class YoloModeTests(unittest.TestCase):
         self.assertEqual([(label.boundary, label.texts) for label in labels],
                          [("yolo", ["PKG-12345"]), ("yolo", []), ("barcode_only", ["OUTSIDE"])])
         self.assertEqual(labels[0].to_dict()["yolo_confidence"], 0.95)
-        self.assertAlmostEqual(labels[0].height_above_conveyor_mm, PARCEL_HEIGHT_MM, delta=2)
+        self.assertAlmostEqual(BELT_PLANE.heights(labels[0].center_xyz_mm), PARCEL_HEIGHT_MM, delta=2)
 
     def test_default_mode_records_carry_no_yolo_fields(self):
         image, xyz = synthetic_scene()

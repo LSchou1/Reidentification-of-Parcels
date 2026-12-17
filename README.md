@@ -8,11 +8,30 @@ team can develop them independently.
 | --- | --- |
 | [model_training](model_training/README.md) | YOLO OBB training, annotation, validation, testing, detection, and Python/MATLAB analysis. |
 | [zivid_detection](zivid_detection/README.md) | Zivid 3D capture, parcel features, barcode detection and catalog matching. |
+| [zxing_decode](zxing_decode/README.md) | Standalone evaluation of saved YOLO barcode boxes with ZXing and the Zivid API. |
+| [features](features/) | One module per extracted parcel/label feature, used by `zivid_detection`. |
+| [legacy](legacy/README.md) | Features and prototypes that do not affect re-identification, kept for re-implementation. |
 | [examples](examples/README.md) | Standalone samples and reference code pieces. |
 
 Each module has its own README with setup instructions, commands and tests.
 Run a module's commands from inside its folder. New modules get their own
 top-level folder and a row in the table above.
+
+Final-system offline diagnostics use Live-Flow by default (independent
+recording runs, YOLO parcels/labels and hybrid Zivid decoding). From
+`zivid_detection`, replay saved features with
+`python final_system_test.py --features ..\data\zivid\results\Final-Features\features.jsonl --mode baseline`.
+For calibrated timestamp matching across the back-to-back Live-Flow recordings, use
+`python final_system_test.py --features ..\data\zivid\results\Final-Features\features.jsonl --mode both --calibration ..\data\zivid\calibration\temporal.json --join-recordings`.
+Raw Live-Flow analysis uses 200 mm/s and the EmptyConveyor-RGB empty belt.
+Fresh reports go under ignored `data/zivid/results/Final-System/`.
+Add `--overviews` for package contact sheets or `--catalog-settings FILE` to
+replay with edited comparison weights without changing the saved features.
+Label position uses parcel-relative fractions and a normalized-distance
+default tolerance of 0.0972 (3 × the measured standard deviation); see
+[pipeline details](zivid_detection/PIPELINE_README.md).
+See the module README for calibration and evaluation; unlabelled replay does
+not measure identification accuracy.
 
 To inspect saved-frame pipeline steps without running or changing the catalog,
 use `python inspect_pipeline.py --input ..\data\zivid\raw\MyCapture.zdf --empty-conveyor ..\data\zivid\raw\MyEmptyBelt --workflow labels`
@@ -26,16 +45,29 @@ matching-replay details.
 model_training/     training module (models/ holds the published checkpoints)
 zivid_detection/    detection module (code, configs, tests, docs)
 examples/           standalone samples, not used by the modules
-data/               local only, ignored by Git (datasets, captures, results)
+features/           feature extraction modules used by zivid_detection
+legacy/             unused features and prototypes (not run, not tested)
+zxing_decode/       standalone barcode comparison
+data/               local only, ignored by Git (datasets, captures, reports, results)
 ```
 
 ## Data policy
 
-Datasets, recordings, annotations, generated results, license files and
-secrets are never committed; keep them under the ignored `data/` folder and
-share them separately. The pretrained, batch 16 and batch 24 model weights are
-the exception and are included in `model_training/models/`. Notebooks are
-committed without saved outputs.
+Datasets, recordings, annotations, generated results, report exports, license
+files and secrets are never committed; keep them under the ignored `data/`
+folder and share them separately. The pretrained, batch 16 and batch 24 model
+weights are the exception and are included in `model_training/models/`.
+Notebooks are committed without saved outputs.
+
+The batch 16 and 24 report summaries and their original figures are stored
+locally under `data/reports/parent-upstream-20261206/`; they are not included
+in a fresh clone.
+
+Parent main through `0ba66d9` is integrated. Its updated report assets are local
+under `data/reports/parent-upstream-20261214/`. The updated MATLAB live scripts
+in `rapport_analyse/` retain source without saved outputs; MATLAB execution
+requires the local report exports. Prototype median-volume and strict
+barcode-conflict changes do not change the production catalog's defaults.
 
 ## Environments
 

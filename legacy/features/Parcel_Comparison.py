@@ -20,7 +20,7 @@ class Label:
     #size er en liste af d1,d2
     #color er en liste af L, a, b
     #orientation er en vinkel mellem pakke og label
-    #position er et x og y, vi skal have lavet noget så den er rotation tolerant
+    #position er et x og y, vi skal have lavet noget sï¿½ den er rotation tolerant
 
     def __init__(self, size, placement, orientation, color, inkPercentage):
         self.size = size
@@ -30,7 +30,7 @@ class Label:
         self.inkPercentage = inkPercentage
 
     @staticmethod
-    def compareLabels(label1, label2):        
+    def compareLabels(label1, label2):
 
         #finder deviations
         orientationDeviation   = Parcel.getFeatureDeviation(label1.orientation, label2.orientation)
@@ -57,11 +57,11 @@ class Label:
         placementSimularity       = Parcel.getFeatureSimularity(placementDeviation      , Label.placementMaxDeviation)
 
         #calculating final label confidence
-        confidence = (orientationSimularity**Label.orientationWeight * 
-                      dimensions1Simularity**Label.dimension1Weight * 
-                      dimensions2Simularity**Label.dimension2Weight * 
-                      inkPercentageSimularity**Label.inkPercentageWeight * 
-                      colorSimularity**Label.colorWeight * 
+        confidence = (orientationSimularity**Label.orientationWeight *
+                      dimensions1Simularity**Label.dimension1Weight *
+                      dimensions2Simularity**Label.dimension2Weight *
+                      inkPercentageSimularity**Label.inkPercentageWeight *
+                      colorSimularity**Label.colorWeight *
                       placementSimularity**Label.placementWeight)
         return confidence
 
@@ -83,7 +83,7 @@ class Barcode:
         self.decoded = decoded
 
     @staticmethod
-    def compareBarcodes(barcode1, barcode2):        
+    def compareBarcodes(barcode1, barcode2):
 
         #finder deviations
         orientationDeviation   = Parcel.getFeatureDeviation(barcode1.orientation, barcode2.orientation)
@@ -101,9 +101,9 @@ class Barcode:
         placementSimularity       = Parcel.getFeatureSimularity(placementDeviation      , Barcode.placementMaxDeviation)
 
         #calculating final Barcode confidence
-        confidence = (orientationSimularity**Barcode.orientationWeight * 
-                      dimensions1Simularity**Barcode.dimension1Weight * 
-                      dimensions2Simularity**Barcode.dimension2Weight * 
+        confidence = (orientationSimularity**Barcode.orientationWeight *
+                      dimensions1Simularity**Barcode.dimension1Weight *
+                      dimensions2Simularity**Barcode.dimension2Weight *
                       placementSimularity**Barcode.placementWeight)
         return confidence
 
@@ -123,14 +123,14 @@ class Parcel:
     colorMaxDeviation = 5.0
 
     minParcelCycleTime = 100 #i sekunder SKAL TUNES. siger instant no match hvis en pakke ses hurtigere end denne tid
-    gracePeriod = 8 #hvor mange sekunder vi må se pakken igen. Så når vi tager 2 billeder lige efter hinanden og samme pakke er på at det ikke fucker
-    #skal måske også have noget alla "hvis pakken kommer inden for kort tid af mincycletime får den et confidence boost"
+    gracePeriod = 8 #hvor mange sekunder vi mï¿½ se pakken igen. Sï¿½ nï¿½r vi tager 2 billeder lige efter hinanden og samme pakke er pï¿½ at det ikke fucker
+    #skal mï¿½ske ogsï¿½ have noget alla "hvis pakken kommer inden for kort tid af mincycletime fï¿½r den et confidence boost"
 
 
-    #labels og barcodes er tænkt som en liste af label/barcode objekter. 
+    #labels og barcodes er tï¿½nkt som en liste af label/barcode objekter.
     #BoundingCube er en liste af d1,d2,d3
     #color er en liste af L, a, b
-    #timestamp er tænkt som et python datetime.datetime object, hvilket gerne skulle være hvad en frame retunerer når man caller frame.info.time_stamp
+    #timestamp er tï¿½nkt som et python datetime.datetime object, hvilket gerne skulle vï¿½re hvad en frame retunerer nï¿½r man caller frame.info.time_stamp
     def __init__(self, volume, boundingCube, squareness, color, timestamp, labels, barcodes):
         self.volume = volume
         self.boundingCube = boundingCube
@@ -183,16 +183,11 @@ class Parcel:
     #retunere "match" hvis begge decoded barcodes er ens, retunerer "no match" hvis begge decoded er forskellige, retunerer "unknown" hvis kun 1 eller 0 pakker har en decoded
     @staticmethod
     def compareParcelBarcodes(parcel1, parcel2):
-        result = "unknown"
-
-        #checking decoded barcodes.
-        for barcode1 in parcel1.barcodes:
-            for barcode2 in parcel2.barcodes:
-                if (barcode1.decoded == barcode2.decoded and barcode1.decoded != "blank"):
-                    result = "match"
-                if (barcode1.decoded != barcode2.decoded and barcode1.decoded != "blank" and barcode2.decoded != "blank"):
-                    result = "no match"
-        return result
+        codes1 = {barcode.decoded for barcode in parcel1.barcodes if barcode.decoded not in (None, "", "blank")}
+        codes2 = {barcode.decoded for barcode in parcel2.barcodes if barcode.decoded not in (None, "", "blank")}
+        if codes1 & codes2:
+            return "match"
+        return "no match" if codes1 and codes2 else "unknown"
 
     @staticmethod
     def compareParcelUniversalFeatures(parcel1, parcel2):
@@ -290,4 +285,3 @@ class Parcel:
         finalConfidence = universalFeatureConfidence + stickerConfidenceBonus
         print("stickers contributed ", stickerConfidenceBonus, " and the final confidence is ",finalConfidence)
         return finalConfidence
-

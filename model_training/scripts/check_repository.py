@@ -1,7 +1,17 @@
 """Reject private assets and saved notebook output in the repository Git index."""
 import json
+from io import BytesIO
 from pathlib import PurePosixPath
 import subprocess
+from zipfile import ZipFile
+from xml.etree import ElementTree
+
+
+def has_matlab_output(blob):
+    with ZipFile(BytesIO(blob)) as notebook:
+        output = ElementTree.fromstring(notebook.read('matlab/output.xml'))
+    return any(len(section) for section in (output.find('outputArray'), output.find('regionArray'))
+               if section is not None)
 
 
 def forbidden_paths(paths, read_blob):
@@ -9,22 +19,9 @@ def forbidden_paths(paths, read_blob):
     placeholders = {
         'model_training/models/.gitkeep', 'model_training/models/checksums.json',
         'model_training/models/README.md',
-        # Aggregate tables required by the two report Live Scripts.
-        'model_training/analysis_files/batch16/training/results.csv',
-        'model_training/analysis_files/batch16/training/matlab_training_map.csv',
-        'model_training/analysis_files/batch16/val/threshold_grid.csv',
-        'model_training/analysis_files/batch16/val/matlab_iou_curve.csv',
-        'model_training/analysis_files/batch24/training/results.csv',
-        'model_training/analysis_files/batch24/training/matlab_training_map.csv',
         'zivid_detection/experiments/camera_settings/results-template.csv',
-        # Figures explicitly included in the bachelor report.
-        'rapport_analyse/F1-score-3xIOU.png',
-        'rapport_analyse/F1-score.png',
-        'rapport_analyse/mAP50-95_validering.png',
-        'rapport_analyse/ml_test_metrics.png',
-        'rapport_analyse/obb_loss.png',
     }
-    private_dirs = {'data', 'raw', 'annotated', 'captures', 'outputs', 'exports', 'tmp',
+    private_dirs = {'data', 'raw', 'annotated', 'captures', 'outputs', 'exports', 'analysis_files', 'tmp',
                     'private', 'licenses', 'secrets', '.venv', 'venv', '__pycache__',
                     '.pytest_cache', '.ipynb_checkpoints'}
     asset_suffixes = {'.zdf', '.ply', '.pcd', '.zip', '.7z', '.jpg', '.jpeg', '.png',
@@ -49,6 +46,8 @@ def forbidden_paths(paths, read_blob):
             notebook = json.loads(read_blob(name))
             if any(cell.get('outputs') or cell.get('attachments') for cell in notebook.get('cells', [])):
                 forbidden.append(name)
+        if path.suffix.lower() == '.mlx' and has_matlab_output(read_blob(name)):
+            forbidden.append(name)
     return forbidden
 
 

@@ -101,8 +101,10 @@ also supported. `--data-root` never changes these configured model paths.
 ## Report results and bundled models
 
 Open [the report analysis](docs/analysis.md) for the final batch 16 and batch 24
-training curves and the batch 16 validation and test figures. The MATLAB files
-read the aggregate results bundled with the report.
+training curves and batch 16 validation and test metrics. The aggregate results
+and original figures are local under
+`../data/reports/parent-upstream-20261206/`; they are not committed. The
+output-free MATLAB scripts read those local report files.
 
 `obb.yaml` selects batch 16 for a fresh clone. Use `configs/batch24.yaml` to
 choose batch 24, or use `--weights` to override the checkpoint.
@@ -132,13 +134,14 @@ obb.py / obb.yaml           Main commands and default configuration
 configs/                   Batch 16 and batch 24 report configurations
 src/obb_*.py                Dataset, training, evaluation, gallery and curve analysis
 src/obb_editor.js           Browser annotation editor
-analysis_files/            Report CSV and JSON files
 scripts/                   Local asset import and Git privacy check
 models/                    Published pretrained and batch 16/24 checkpoints
 ```
 
 Local images, annotations and outputs live in the repository root’s `data/` folder.
-The full batch 16 and 24 runs are under `data/output/obb/final/`.
-The OBB MATLAB files and saved report figures are in `rapport_analyse/`.
+The full batch 16 and 24 runs, if supplied, belong under `data/output/obb/final/`.
+The local report data and original figures are under
+`data/reports/parent-upstream-20261206/`; the MATLAB source scripts are in
+`../rapport_analyse/`.
 
 Run `python scripts/check_repository.py` to check the Git index for private assets.
