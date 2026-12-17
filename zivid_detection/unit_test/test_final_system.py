@@ -162,13 +162,17 @@ def test_catalog_settings_change_matches_and_overviews_are_opt_in():
         features = folder / "input.jsonl"
         features.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
         settings = folder / "settings.json"
-        settings.write_text(json.dumps({"config": {"weights": {"volume": 0}}}), encoding="utf-8")
+        settings.write_text(json.dumps({"config": {
+            "weights": {"volume": 0}, "ink_tolerance": 0.05, "label_weights": {"ink_ratio": 2.0},
+        }}), encoding="utf-8")
         args = ["--features", str(features), "--output-root", directory]
         default = run(parse_arguments(args))
         tuned = run(parse_arguments([*args, "--catalog-settings", str(settings), "--overviews"]))
         for path, expected in ((default, 2), (tuned, 1)):
             summary = json.loads((path / "summary.json").read_text(encoding="utf-8"))
             assert summary["runs"]["run_01"]["modes"]["baseline"]["packages"] == expected
+            assert "ink_tolerance" not in summary["config"]
+            assert "ink_ratio" not in summary["config"]["label_weights"]
         assert not (default / "run_01" / "baseline").exists()
         assert (tuned / "run_01" / "baseline" / "catalog_overview.jpg").is_file()
         settings.write_text(json.dumps({"config": {"weights": {"perimeter": 0}}}), encoding="utf-8")

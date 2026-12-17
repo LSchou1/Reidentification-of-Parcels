@@ -146,17 +146,28 @@ class CompareTest(unittest.TestCase):
         self.assertAlmostEqual(parts["position"], np.exp(-0.5 * (distance / 0.0972) ** 2))
         self.assertAlmostEqual(parts["angle"], np.exp(-0.5))
 
-    def test_label_ink_and_barcode_geometry_are_scored_in_their_own_pairs(self):
+        cfg = CompareConfig(label_angle_tolerance=1.0)
+        _, parts = label_similarity(label(0, 0, angle=89), label(0, 0, angle=-89), config=cfg)
+        self.assertAlmostEqual(parts["angle"], np.exp(-2))
+
+    def test_label_color_and_barcode_geometry_are_scored_in_their_own_pairs(self):
         first = label(0, 0)
         first.update(ink_ratio=0.1, area_mm2=7000, barcodes=[
             {"text": None, "length_mm": 60, "height_mm": 20, "on_parcel": first["on_parcel"]}])
         other = copy.deepcopy(first)
         other.update(ink_ratio=0.2, area_mm2=3000)
+        self.assertEqual(label_similarity(first, other)[0], 1.0)
+        other["paper_lab"] = [180.0, 128.0, 128.0]
         other["barcodes"][0].update(length_mm=20, height_mm=60)
         _, details = compare_observations(parcel([first]), parcel([other]))
         self.assertAlmostEqual(details["features"]["barcodes"], 1.0)
         self.assertLess(details["features"]["labels"], 0.01)
-        self.assertNotIn("area", label_similarity(first, other)[1])
+        score, parts = label_similarity(first, other)
+        self.assertNotIn("area", parts)
+        self.assertNotIn("ink_ratio", parts)
+        cfg = CompareConfig()
+        cfg.label_weights["color"] = 2.0
+        self.assertAlmostEqual(label_similarity(first, other, config=cfg)[0], score ** 2)
         self.assertEqual(len(details["label_pairs"]), 1)
         self.assertEqual(len(details["barcode_pairs"]), 1)
 

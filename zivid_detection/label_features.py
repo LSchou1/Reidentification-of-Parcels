@@ -407,7 +407,6 @@ class Label:
     length_mm: float | None = None
     width_mm: float | None = None
     yolo_confidence: float | None = None
-    ink_ratio: float | None = None
 
     @property
     def area_px(self):
@@ -426,7 +425,6 @@ class Label:
             "length_mm": _round(self.length_mm),
             "width_mm": _round(self.width_mm),
             "paper_lab": None if self.paper_lab is None else [round(v, 1) for v in self.paper_lab],
-            "ink_ratio": _round(self.ink_ratio, 3),
         }
         if self.yolo_confidence is not None:
             record["yolo_confidence"] = round(self.yolo_confidence, 3)
@@ -612,8 +610,6 @@ class LabelDetector:
         for label in labels:
             if label.boundary != "barcode_only":
                 label.paper_lab = average_lab(bgr, label.corners_px, barcode_boxes)
-                if label.mask.any():
-                    label.ink_ratio = float(ink[label.mask].mean())
         return labels
 
     # ---- steps 1-2: SDK results and their rotated outlines
@@ -1034,12 +1030,12 @@ class LabelDetector:
                                                corners_px=quad)
                     continue
                 mask = _fill_quad(gray.shape, quad)
-                ink_ratio = float(ink[mask].mean())
-                if not cfg.text_label_ink[0] <= ink_ratio <= cfg.text_label_ink[1]:
+                print_fraction = float(ink[mask].mean())
+                if not cfg.text_label_ink[0] <= print_fraction <= cfg.text_label_ink[1]:
                     self._trace_text_candidate(gray, (x, y, w, h), "rejected",
                                                "Ink fraction is outside the configured label range.",
-                                               candidate=index, tolerance=tolerance, ink_ratio=ink_ratio,
-                                               allowed_ink_ratio=cfg.text_label_ink, corners_px=quad)
+                                               candidate=index, tolerance=tolerance, print_fraction=print_fraction,
+                                               allowed_print_fraction=cfg.text_label_ink, corners_px=quad)
                     continue
                 overlapping = [other for other in labels + found
                                if (other.mask & mask).sum() > 0.3 * min(other.mask.sum(), mask.sum())]
@@ -1080,7 +1076,7 @@ class LabelDetector:
                     continue  # a whole parcel (belt around it) rather than a label on a parcel
                 self._trace_text_candidate(gray, (x, y, w, h), "completed",
                                            "Candidate passed label appearance and surface checks.",
-                                           candidate=index, tolerance=tolerance, ink_ratio=ink_ratio,
+                                           candidate=index, tolerance=tolerance, print_fraction=print_fraction,
                                            paper_lightness=float(paper[0]), contrast=float(contrast),
                                            corners_px=quad)
                 if overlapping:

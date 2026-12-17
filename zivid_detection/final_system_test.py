@@ -174,6 +174,10 @@ def run(args):
         config = settings.get("config") if isinstance(settings, dict) else None
         if not isinstance(config, dict):
             raise ValueError("--catalog-settings must contain a 'config' object")
+        # Catalogs saved before ink matching was removed can still be replayed.
+        config.pop("ink_tolerance", None)
+        if isinstance(config.get("label_weights"), dict):
+            config["label_weights"].pop("ink_ratio", None)
         defaults = asdict(compare)
         for name, value in config.items():
             if name not in defaults:

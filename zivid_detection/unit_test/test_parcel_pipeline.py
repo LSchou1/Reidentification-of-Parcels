@@ -118,7 +118,7 @@ class ParcelFeatureTests(unittest.TestCase):
         np.testing.assert_array_equal(record["color_lab"], cv2.cvtColor(bgr[:1, :1], cv2.COLOR_BGR2LAB)[0, 0])
         label = record["labels"][0]
         self.assertEqual((label["length_mm"], label["width_mm"]), (57.6, 38.4))
-        self.assertIsNotNone(label["ink_ratio"])
+        self.assertNotIn("ink_ratio", label)
         np.testing.assert_array_equal(label["paper_lab"], cv2.cvtColor(bgr[91:92, 101:102], cv2.COLOR_BGR2LAB)[0, 0])
         self.assertNotIn("dhash", label)
         self.assertNotIn("orientation_deg", label)

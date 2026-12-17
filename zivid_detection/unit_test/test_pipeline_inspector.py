@@ -95,8 +95,9 @@ class InspectorTests(unittest.TestCase):
         self.assertTrue(_same_parcel_features(current, [dict(observation(), dimensions_mm=[400.0, 250.0, 60.0])]))
         current[0]["labels"] = [{"boundary": "paper_region", "texts": ["PKG"], "corners_px": [[0, 0]],
                                  "length_mm": 10.0, "width_mm": 8.0, "paper_lab": [230, 128, 128],
-                                 "ink_ratio": 0.3,
                                  "on_parcel": {"center_uv": [0.5, 0.5], "angle_deg": 0.0}}]
+        self.assertTrue(_same_parcel_features(current, [dict(observation(), labels=[
+            {**current[0]["labels"][0], "ink_ratio": 0.3}])]))
         self.assertFalse(_same_parcel_features(current, [dict(observation(), labels=[
             {**current[0]["labels"][0], "corners_px": [[1, 0]]}])]))
 

@@ -341,8 +341,7 @@ Labels with only text (or with an unreadable code) are found from the print inst
 
 - **Size:** map the four corners to point-cloud pixels, take the mean of their heights, then convert the sides of
   their minimum-area rectangle to mm at that distance. A missing depth sample leaves the size unavailable.
-- **Label colour and ink:** take the mean Lab inside the label after excluding barcode polygons. The ink ratio is
-  the fraction of the label covered by the ink mask.
+- **Label colour:** take the mean Lab inside the label after excluding barcode polygons.
 - **Pose:** both labels and barcodes get a 2D placement and orientation relative to the parcel box.
 
 ### 4.6 Optional YOLO detectors ([yolo_detector.py](yolo_detector.py))
@@ -413,8 +412,9 @@ best sighting, because each sighting may show another side or turn. All settings
    dimensions (saved as `dimensions_mm`), and CIE76 distance for Lab. Convert each deviation to a Gaussian similarity and multiply the
    similarities raised to their weights. Reject pairs below the universal threshold (0.50 by default).
 4. **Occasional features.** Pair labels and barcodes separately using Hungarian assignment. Both use their
-   sorted sizes, relative angle and normalized placement. Labels also use colour and ink ratio. Try each
-   layout at 0° and 180°, then use the higher mean similarity to close that fraction of the gap to 1.0.
+   sorted sizes, relative angle and normalized placement. Labels also use colour. Apply the same weighted
+   product to each pair. Try the layout at 0° and 180°, then use the higher mean similarity to close that
+   fraction of the gap to 1.0.
    The denominator is the smaller label count plus the smaller barcode count.
 
 Existing JSONL files can still be read. Re-extract captures to obtain the report measurements and barcode poses in

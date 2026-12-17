@@ -77,18 +77,27 @@ class CompareConfig:
     ambiguity_margin: float = 0.05
     universal_threshold: float = 0.5
     timestamp_gate: bool = True
-    weights: dict = field(default_factory=lambda: dict.fromkeys(
-        ("dimension1", "dimension2", "dimension3", "volume", "color"), 1.0))
+    weights: dict = field(default_factory=lambda: {
+        "dimension1": 1.0,
+        "dimension2": 1.0,
+        "dimension3": 1.0,
+        "volume": 1.0,
+        "color": 1.0,
+    })
     dimension_tolerance_fraction: float = 0.05
     volume_tolerance: float = 0.05
     color_tolerance: float = 5.0
-    label_weights: dict = field(default_factory=lambda: dict.fromkeys(
-        ("dimension1", "dimension2", "position", "angle", "color", "ink_ratio"), 1.0))
+    label_weights: dict = field(default_factory=lambda: {
+        "dimension1": 1.0,
+        "dimension2": 1.0,
+        "position": 1.0,
+        "angle": 1.0,
+        "color": 1.0,
+    })
     label_size_tolerance: float = 0.05
     label_position_tolerance: float = 0.0972
     label_angle_tolerance: float = 0.05
     label_color_tolerance: float = 5.0
-    ink_tolerance: float = 0.05
 
 
 def _gauss(difference, tolerance):
@@ -116,28 +125,32 @@ def _relative_deviation(a, b):
     return abs(a - b) / mean if mean else 0.0
 
 
-def _similarities(a, b, tolerances):
-    return {name: _gauss(_relative_deviation(a[name], b[name]), tolerance)
-            for name, tolerance in tolerances.items()
-            if a.get(name) is not None and b.get(name) is not None}
+def _dimension_similarities(a, b, tolerance):
+    if a is None or b is None:
+        return {}
+    return {f"dimension{index}": _gauss(_relative_deviation(first, second), tolerance)
+            for index, (first, second) in enumerate(zip(a, b), start=1)}
+
+
+def _weighted_score(similarities, weights):
+    """Multiply the available similarities raised to their weights (report equation 21)."""
+    active = {name: score for name, score in similarities.items() if weights[name] > 0}
+    confidence = prod(score ** weights[name] for name, score in active.items()) if active else 0.0
+    return confidence, active
 
 
 def _size(record, width_key):
     length, width = record.get("length_mm"), record.get(width_key)
-    return {} if length is None or width is None else dict(
-        zip(("dimension1", "dimension2"), sorted((length, width), reverse=True)))
+    return None if length is None or width is None else sorted((length, width), reverse=True)
 
 
 def label_similarity(a: dict, b: dict, quarter_turns=0, config: CompareConfig | None = None, *, barcode=False):
     """Compare one label pair or one barcode pair using report sections 7.0.7, 7.0.8 and 8.4."""
     cfg = config or CompareConfig()
     width_key = "height_mm" if barcode else "width_mm"
-    parts = _similarities(_size(a, width_key), _size(b, width_key),
-                          dict.fromkeys(("dimension1", "dimension2"), cfg.label_size_tolerance))
-    if not barcode:
-        parts.update(_similarities(a, b, {"ink_ratio": cfg.ink_tolerance}))
-        if a.get("paper_lab") is not None and b.get("paper_lab") is not None:
-            parts["color"] = _gauss(_delta_e(a["paper_lab"], b["paper_lab"]), cfg.label_color_tolerance)
+    parts = _dimension_similarities(_size(a, width_key), _size(b, width_key), cfg.label_size_tolerance)
+    if not barcode and a.get("paper_lab") is not None and b.get("paper_lab") is not None:
+        parts["color"] = _gauss(_delta_e(a["paper_lab"], b["paper_lab"]), cfg.label_color_tolerance)
     pose_a, pose_b = a.get("on_parcel") or {}, b.get("on_parcel") or {}
     center_a, center_b = pose_a.get("center_uv"), pose_b.get("center_uv")
     if center_a is not None and center_b is not None:
@@ -148,12 +161,10 @@ def label_similarity(a: dict, b: dict, quarter_turns=0, config: CompareConfig | 
         parts["position"] = _gauss(distance, cfg.label_position_tolerance)
     angle_a, angle_b = pose_a.get("angle_deg"), pose_b.get("angle_deg")
     if angle_a is not None and angle_b is not None:
+        angle_a = (angle_a + 90) % 180 - 90
         angle_b = (angle_b + 90 * quarter_turns + 90) % 180 - 90
-        difference = abs((angle_a - angle_b + 90) % 180 - 90)
-        mean_angle = (abs(angle_a) + abs(angle_b)) / 2
-        parts["angle"] = _gauss(difference / mean_angle if mean_angle else 0.0, cfg.label_angle_tolerance)
-    parts = {name: score for name, score in parts.items() if cfg.label_weights[name] > 0}
-    return (prod(score ** cfg.label_weights[name] for name, score in parts.items()) if parts else 0.0), parts
+        parts["angle"] = _gauss(_relative_deviation(angle_a, angle_b), cfg.label_angle_tolerance)
+    return _weighted_score(parts, cfg.label_weights)
 
 
 def _match_stickers(a, b, turns, cfg, *, barcode=False):
@@ -179,15 +190,15 @@ def compare_identity(a: dict, b: dict, config: CompareConfig | None = None):
                           for p in (a, b)]
     codes_a, codes_b = _codes(a), _codes(b)
     result = {"score": None, "features": {}, "label_pairs": [], "barcode_pairs": [], "turn_deg": 0}
-    count = min(len(labels_a), len(labels_b)) + min(len(codes_a), len(codes_b))
-    if not count:
+    sticker_count = min(len(labels_a), len(labels_b)) + min(len(codes_a), len(codes_b))
+    if not sticker_count:
         return result
     for turns in (0, 2):
         labels = _match_stickers(labels_a, labels_b, turns, cfg)
         codes = _match_stickers(codes_a, codes_b, turns, cfg, barcode=True)
         features = {kind: sum(pair[2] for pair in pairs) / len(pairs)
                     for kind, pairs in (("labels", labels), ("barcodes", codes)) if pairs}
-        score = sum(pair[2] for pair in labels + codes) / count
+        score = sum(pair[2] for pair in labels + codes) / sticker_count
         if result["score"] is None or score > result["score"]:
             result.update(score=score, features=features, label_pairs=labels, barcode_pairs=codes, turn_deg=turns * 90)
     return result
@@ -196,21 +207,17 @@ def compare_identity(a: dict, b: dict, config: CompareConfig | None = None):
 def compare_physical(a: dict, b: dict, config: CompareConfig | None = None):
     """Section 8.3, the product of the available weighted Gaussian similarities."""
     cfg = config or CompareConfig()
-    dims_a, dims_b = dimensions(a), dimensions(b)
-    dimension_keys = ("dimension1", "dimension2", "dimension3")
-    features = _similarities(a, b, {"volume_cm3": cfg.volume_tolerance})
-    if "volume_cm3" in features:
-        features["volume"] = features.pop("volume_cm3")
-    if dims_a and dims_b:
-        features.update(_similarities(dict(zip(dimension_keys, dims_a)), dict(zip(dimension_keys, dims_b)),
-                                      dict.fromkeys(dimension_keys, cfg.dimension_tolerance_fraction)))
+    features = {}
+    volume_a, volume_b = a.get("volume_cm3"), b.get("volume_cm3")
+    if volume_a is not None and volume_b is not None:
+        features["volume"] = _gauss(_relative_deviation(volume_a, volume_b), cfg.volume_tolerance)
+    features.update(_dimension_similarities(dimensions(a), dimensions(b), cfg.dimension_tolerance_fraction))
     color_delta_e = None
     if a.get("color_lab") is not None and b.get("color_lab") is not None:
         color_delta_e = _delta_e(a["color_lab"], b["color_lab"])
         features["color"] = _gauss(color_delta_e, cfg.color_tolerance)
-    features = {name: score for name, score in features.items() if cfg.weights[name] > 0}
-    score = prod(value ** cfg.weights[name] for name, value in features.items()) if features else 0.0
-    return score, features, color_delta_e
+    score, active = _weighted_score(features, cfg.weights)
+    return score, active, color_delta_e
 
 
 def compare_observations(a: dict, b: dict, config: CompareConfig | None = None):
@@ -241,10 +248,11 @@ def compare_observations(a: dict, b: dict, config: CompareConfig | None = None):
     remaining = 1.0
     parts = {}
     for name, value in features.items():
-        factor = value ** cfg.weights[name]
+        weight = cfg.weights[name]
+        factor = value ** weight
         loss = remaining * (1.0 - factor)
         remaining *= factor
-        parts[name] = {"similarity": round(value, 3), "weight": cfg.weights[name],
+        parts[name] = {"similarity": round(value, 3), "weight": weight,
                        "factor": round(factor, 3), "points_lost": round(loss, 3)}
         steps.append({"step": f"{name} similarity {value:.2f}", "change": -loss})
     if "color" in parts:

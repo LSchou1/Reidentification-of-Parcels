@@ -64,11 +64,9 @@ def _steps(parcel: ParcelConfig, compare: CompareConfig, detectors=None):
             "Each label goes to the parcel its mask overlaps most in point-cloud coordinates; otherwise it is "
             "'unassigned'.",
         ], "Labels and barcodes are paired separately, one to one."),
-        ("Label colour and ink", ["labels[].paper_lab", "labels[].ink_ratio"],
-         "features/avg_color, label_features.LabelDetector", [
+        ("Label colour", ["labels[].paper_lab"], "features/avg_color, label_features.LabelDetector", [
             "Mean Lab inside the label with barcode polygons removed.",
-            "Ink ratio is the share of label pixels in the detector's ink mask.",
-        ], "Label appearance terms."),
+        ], "Label appearance term."),
         ("Sticker size", ["labels[].length_mm", "width_mm", "barcodes[].length_mm", "height_mm"],
          "features/sticker_size/sticker_size.py", [
             "Fit a rotated rectangle to the four sticker corners and convert the sides to mm at their mean height.",
@@ -83,7 +81,7 @@ def _steps(parcel: ParcelConfig, compare: CompareConfig, detectors=None):
 
 
 _PARCEL_FIELDS = ("timestamp", "barcodes", "dimensions_mm", "volume_cm3", "color_lab")
-_LABEL_FIELDS = ("length_mm", "width_mm", "paper_lab", "ink_ratio", "on_parcel")
+_LABEL_FIELDS = ("length_mm", "width_mm", "paper_lab", "on_parcel")
 _BARCODE_FIELDS = ("text", "length_mm", "height_mm", "on_parcel")
 
 
