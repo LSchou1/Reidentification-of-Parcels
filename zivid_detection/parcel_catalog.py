@@ -5,11 +5,9 @@ every parcel already in the catalog. If the best confidence reaches ``match_thre
 package: the catalog does not get a duplicate, it only notes the new sighting (file, time, parcel index).
 Otherwise a new package is added. Two parcels in the same frame are never the same package.
 
-The comparison has two stages: a tracking number found on both sightings matches them at once; otherwise the
-physical features decide. It is rotation- and flip-invariant: the three dimensions are compared sorted (so a
-parcel standing upright matches it lying down), label positions and angles are measured in the parcel's own
-frame trying the 180 deg turn (and 90 deg for square-ish parcels), and labels only count when both sightings
-show labels on the same face up.
+The comparison follows the report's cascade: timestamp, decoded barcode, universal features and stickers.
+The three parcel dimensions are compared in descending order. Labels and barcodes are paired separately,
+trying a 180 degree turn of the whole sticker layout. Stickers can only raise the confidence.
 
     All saved captures:  python parcel_catalog.py --input ..\data\zivid\raw\Test-Captures1 --empty-conveyor ..\data\zivid\raw\Empty-Conveyor
     Re-use an analysis:  python parcel_catalog.py --features ..\data\zivid\results\Results\features.jsonl
@@ -35,8 +33,7 @@ Each dataset is written to ../data/zivid/results/Results-Catalog/<name>/ with it
 images and run_info.json. That folder is deleted before the dataset runs, so a re-run never mixes with an
 earlier one; other datasets' folders are left alone, and a folder holding .zdf files is never deleted.
 Datasets run one after another; a failing dataset is reported and the rest still run (exit code 1).
-Moving datasets (speed_mm_s > 0) get moving-belt color correction (see conveyor_color.py); label and barcode
-sizes/poses in mm are not corrected for the motion.
+Moving datasets (speed_mm_s > 0) use the report's motion-aligned image for sticker and parcel analysis.
 
 Performance options:
     --workers N          Saved-frame processes per dataset (default 1). Start with 2 if memory permits;
@@ -57,100 +54,51 @@ from __future__ import annotations
 import argparse
 from contextlib import nullcontext
 import csv
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 import json
 from pathlib import Path
 import sys
+from math import exp, prod, sqrt
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
+
 from passage_tracking import PassageTracker, TemporalConfig
 
 from yolo_detector import add_detector_arguments, detector_arguments, detector_options
-LONG_BARCODE = 8  # decoded values at least this long are treated as unique tracking numbers
 OVERVIEW_ROWS_PER_PAGE = 40  # packages per overview image (JPEG allows at most 65535 px per side)
 OVERVIEW_MAX_CROPS = 12  # sightings shown per package (evenly spaced, first and last included)
 
 
 @dataclass
 class CompareConfig:
-    """Weights and tolerances of the comparison (calibrated on the test captures; adjust with more data).
-
-    The comparison has two separate stages:
-      1. Identity marks (barcodes and labels, which disappear when a parcel is flipped):
-         - a tracking number (decoded value of >= LONG_BARCODE characters) on both sightings decides at once
-           (confidence ``barcode_match_confidence``). Without a shared tracking number stage 2 decides, also
-           when both show different ones (``conflicting_barcode_factor`` = 1.0; lower it to penalise that);
-         - matching labels and shared short codes give an identity score that can only *raise* the result
-           (``label_boost``). Missing, hidden or differently detected labels never lower it.
-      2. Physical features (always visible): colour, the three dimensions and the volume. Each gives a
-         similarity in [0, 1]; a feature with tolerance ``t`` gives exp(-0.5 * (difference / t)^2), so 0.61 at
-         one tolerance and 0.14 at two. They are combined with a weighted *geometric* mean: the same package
-         must agree on every physical feature, so one clearly wrong feature pulls the score down.
-    Result without a tracking number: physical + label_boost * identity * (1 - physical), then the colour veto.
-    """
-
-    match_threshold: float = 0.90  # same package at or above this
-    ambiguity_margin: float = 0.05  # flag a match if the second-best package is this close
-    # ---- stage 1: identity marks
-    barcode_match_confidence: float = 1.0  # confidence of a shared tracking number
-    # Confidence is multiplied by this if both show tracking numbers and none is shared. 1.0 = the physical
-    # features decide alone (a parcel may carry several labels, and only one may be readable per capture).
-    conflicting_barcode_factor: float = 1.0
-    label_boost: float = 0.5  # share of the remaining gap to 1.0 closed by a perfect label match
-    identity_weights: dict = field(default_factory=lambda: {
-        "labels": 3.0,  # one-to-one label matching (size, colour, print, position, angle), same face up only
-        "barcode_values": 1.0,  # shared short (non-unique) values such as sort codes ("BG1"), if both have some
-    })
-    # ---- stage 2: physical features
-    weights: dict = field(default_factory=lambda: {
-        "color": 1.0,  # colour of the parcel material (labels masked out), CIE-LAB
-        "dimensions": 3.0,  # the three box dimensions, compared sorted so any side may face up
-        "volume": 6.0,
-    })
-    color_tolerance: float = 10.0  # CIE76 delta-E; shiny bags change with their angle to the light
-    # A clearly different colour vetoes the match, also after a label boost.
-    # Repeats of one package measure delta-E 0-3; black vs dark-grey bag measures 13.7.
-    color_veto_delta_e: float = 8.0  # delta-E above which the colours count as different
-    color_veto_factor: float = 0.5  # confidence is multiplied by this when they do (1.0 = no veto)
-    # Each sighting gives three unordered dimensions (top-view length and width, and height). Both triples are
-    # sorted and compared largest-to-largest etc., so an upright parcel matches the same parcel lying down.
-    dimension_tolerance_mm: float = 12.0  # per dimension, plus dimension_tolerance_fraction of that dimension
-    dimension_tolerance_fraction: float = 0.08  # bags sag and bulge differently on each side
-    volume_tolerance: float = 0.2  # on |log(volume ratio)|: 0.2 ~ 20 %
-    square_ratio: float = 0.85  # width/length above this: the long axis may swap, so also try 90 deg turns
-    # labels
-    label_weights: dict = field(default_factory=lambda: {
-        "size": 1.0, "area": 1.0, "color": 1.0, "print": 1.0, "position": 1.0, "angle": 0.5, "barcode": 2.0,
-        "barcode_size": 1.0})
-    label_size_tolerance_mm: float = 8.0  # plus 5 % of the label length
-    label_area_tolerance: float = 0.15  # on |log(label area ratio)|
-    barcode_size_tolerance_mm: float = 5.0  # on the length/height difference of the closest barcode
-    label_color_tolerance: float = 12.0  # delta-E of the label paper
-    label_position_tolerance: float = 0.0972  # 3 x 0.0324 standard deviation of normalized placement distances
-    label_angle_tolerance_deg: float = 13.0
-    print_same_bits: int = 8  # dHash distance (of 64 bits) still counted as an identical print
-    print_different_bits: int = 26  # distance from which the prints are unrelated
-    min_label_pair: float = 0.35  # weaker label pairs are left unmatched
+    match_threshold: float = 0.90
+    ambiguity_margin: float = 0.05
+    universal_threshold: float = 0.5
+    timestamp_gate: bool = True
+    weights: dict = field(default_factory=lambda: dict.fromkeys(
+        ("dimension1", "dimension2", "dimension3", "volume", "color"), 1.0))
+    dimension_tolerance_fraction: float = 0.05
+    volume_tolerance: float = 0.05
+    color_tolerance: float = 5.0
+    label_weights: dict = field(default_factory=lambda: dict.fromkeys(
+        ("dimension1", "dimension2", "position", "angle", "color", "ink_ratio"), 1.0))
+    label_size_tolerance: float = 0.05
+    label_position_tolerance: float = 0.0972
+    label_angle_tolerance: float = 0.05
+    label_color_tolerance: float = 5.0
+    ink_tolerance: float = 0.05
 
 
-# ------------------------------------------------------------------------------------- comparison
 def _gauss(difference, tolerance):
-    return float(np.exp(-0.5 * (difference / tolerance) ** 2))
+    return exp(-0.5 * (difference / tolerance) ** 2)
 
 
 def _delta_e(lab_a, lab_b):
-    """CIE76 distance between two OpenCV 8-bit LAB colours (L*255/100, a+128, b+128)."""
+    """CIE76 distance between two OpenCV Lab8 colours."""
     scale = np.array([100.0 / 255.0, 1.0, 1.0])
     return float(np.linalg.norm((np.asarray(lab_a) - np.asarray(lab_b)) * scale))
-
-
-def _log_ratio(a, b):
-    return abs(float(np.log(max(a, 1e-6) / max(b, 1e-6))))
-
-
-def _hamming(a_hex, b_hex):
-    return bin(int(a_hex, 16) ^ int(b_hex, 16)).count("1")
 
 
 def _codes(observation):
@@ -158,245 +106,168 @@ def _codes(observation):
 
 
 def _values(observation):
-    return {b["text"] for b in _codes(observation) if b.get("text")}
+    values = observation.get("barcodes") or []
+    decoded = {code.get("text") for code in _codes(observation)}
+    return (set(values) | decoded) - {None, "", "blank"}
 
 
-def _barcode_sizes(label):
-    """(short, long) side in mm of every measured barcode in a label, decoded or not."""
-    return [sorted((c["length_mm"], c["height_mm"])) for c in label.get("barcodes", [])
-            if c.get("length_mm") is not None and c.get("height_mm") is not None]
+def _relative_deviation(a, b):
+    mean = (abs(a) + abs(b)) / 2
+    return abs(a - b) / mean if mean else 0.0
 
 
-def _rotate_pose(pose, quarter_turns):
-    if pose is None:
-        return None
-    center_uv = pose.get("center_uv")
-    if center_uv is not None:
-        x, y = center_uv
-        for _ in range(quarter_turns % 4):
-            x, y = 1.0 - y, x
-        center_uv = [x, y]
-    angle = pose.get("angle_deg")
-    if angle is not None:
-        angle = (angle + 90.0 * quarter_turns + 90.0) % 180.0 - 90.0
-    return {"center_uv": center_uv, "angle_deg": angle}
+def _similarities(a, b, tolerances):
+    return {name: _gauss(_relative_deviation(a[name], b[name]), tolerance)
+            for name, tolerance in tolerances.items()
+            if a.get(name) is not None and b.get(name) is not None}
 
 
-def label_similarity(a: dict, b: dict, quarter_turns=0, config: CompareConfig | None = None):
-    """Similarity in [0, 1] of two label dicts, with ``b``'s parcel turned by ``quarter_turns`` x 90 deg."""
+def _size(record, width_key):
+    length, width = record.get("length_mm"), record.get(width_key)
+    return {} if length is None or width is None else dict(
+        zip(("dimension1", "dimension2"), sorted((length, width), reverse=True)))
+
+
+def label_similarity(a: dict, b: dict, quarter_turns=0, config: CompareConfig | None = None, *, barcode=False):
+    """Compare one label pair or one barcode pair using report sections 7.0.7, 7.0.8 and 8.4."""
     cfg = config or CompareConfig()
-    parts = {}
-    if a.get("length_mm") is not None and b.get("length_mm") is not None:
-        difference = np.hypot(a["length_mm"] - b["length_mm"], a["width_mm"] - b["width_mm"])
-        parts["size"] = _gauss(difference, cfg.label_size_tolerance_mm + 0.05 * max(a["length_mm"], b["length_mm"]))
-    if a.get("area_mm2") and b.get("area_mm2"):
-        parts["area"] = _gauss(_log_ratio(a["area_mm2"], b["area_mm2"]), cfg.label_area_tolerance)
-    sizes_a, sizes_b = _barcode_sizes(a), _barcode_sizes(b)
-    if sizes_a and sizes_b:
-        few, many = sorted((sizes_a, sizes_b), key=len)
-        parts["barcode_size"] = float(np.mean([max(_gauss(np.hypot(*np.subtract(s, t)), cfg.barcode_size_tolerance_mm)
-                                                   for t in many) for s in few]))
-    if a.get("paper_lab") is not None and b.get("paper_lab") is not None:
-        parts["color"] = _gauss(_delta_e(a["paper_lab"], b["paper_lab"]), cfg.label_color_tolerance)
-    if a.get("dhash") and b.get("dhash"):
-        distance = min(_hamming(a["dhash"], b["dhash"]),
-                       _hamming(a["dhash"], b["dhash_180"]) if b.get("dhash_180") else 64)
-        parts["print"] = float(np.clip((cfg.print_different_bits - distance)
-                                       / (cfg.print_different_bits - cfg.print_same_bits), 0.0, 1.0))
-    pose_a, pose_b = a.get("on_parcel"), _rotate_pose(b.get("on_parcel"), quarter_turns)
-    if pose_a is not None and pose_b is not None:
-        center_a, center_b = pose_a.get("center_uv"), pose_b.get("center_uv")
-        if center_a is not None and center_b is not None:
-            difference = np.linalg.norm(np.asarray(center_a) - np.asarray(center_b)) / np.sqrt(2)
-            parts["position"] = _gauss(difference, cfg.label_position_tolerance)
-        if pose_a.get("angle_deg") is not None and pose_b.get("angle_deg") is not None:
-            difference = abs((pose_a["angle_deg"] - pose_b["angle_deg"] + 90.0) % 180.0 - 90.0)
-            parts["angle"] = _gauss(difference, cfg.label_angle_tolerance_deg)
-    texts_a, texts_b = set(a.get("texts") or []), set(b.get("texts") or [])
-    if texts_a and texts_b:
-        parts["barcode"] = 1.0 if texts_a & texts_b else 0.0
+    width_key = "height_mm" if barcode else "width_mm"
+    parts = _similarities(_size(a, width_key), _size(b, width_key),
+                          dict.fromkeys(("dimension1", "dimension2"), cfg.label_size_tolerance))
+    if not barcode:
+        parts.update(_similarities(a, b, {"ink_ratio": cfg.ink_tolerance}))
+        if a.get("paper_lab") is not None and b.get("paper_lab") is not None:
+            parts["color"] = _gauss(_delta_e(a["paper_lab"], b["paper_lab"]), cfg.label_color_tolerance)
+    pose_a, pose_b = a.get("on_parcel") or {}, b.get("on_parcel") or {}
+    center_a, center_b = pose_a.get("center_uv"), pose_b.get("center_uv")
+    if center_a is not None and center_b is not None:
+        center_b = np.asarray(center_b)
+        for _ in range(quarter_turns % 4):
+            center_b = np.array([1.0 - center_b[1], center_b[0]])
+        distance = np.linalg.norm(np.asarray(center_a) - center_b) / sqrt(2)
+        parts["position"] = _gauss(distance, cfg.label_position_tolerance)
+    angle_a, angle_b = pose_a.get("angle_deg"), pose_b.get("angle_deg")
+    if angle_a is not None and angle_b is not None:
+        angle_b = (angle_b + 90 * quarter_turns + 90) % 180 - 90
+        difference = abs((angle_a - angle_b + 90) % 180 - 90)
+        mean_angle = (abs(angle_a) + abs(angle_b)) / 2
+        parts["angle"] = _gauss(difference / mean_angle if mean_angle else 0.0, cfg.label_angle_tolerance)
     parts = {name: score for name, score in parts.items() if cfg.label_weights[name] > 0}
-    if not parts:
-        return 0.0, parts
-    weights = [cfg.label_weights[name] for name in parts]
-    return float(np.average(list(parts.values()), weights=weights)), parts
+    return (prod(score ** cfg.label_weights[name] for name, score in parts.items()) if parts else 0.0), parts
 
 
-def _match_labels(a, b, quarter_turns, cfg):
-    from scipy.optimize import linear_sum_assignment
-
-    labels_a, labels_b = a.get("labels", []), b.get("labels", [])
-    if not labels_a or not labels_b:
-        return 0.0, []
-    scores = np.array([[label_similarity(la, lb, quarter_turns, cfg)[0] for lb in labels_b] for la in labels_a])
+def _match_stickers(a, b, turns, cfg, *, barcode=False):
+    if not a or not b:
+        return []
+    scores = np.array([[label_similarity(x, y, turns, cfg, barcode=barcode)[0] for y in b] for x in a])
     rows, cols = linear_sum_assignment(-scores)
-    pairs = [(int(i), int(j), float(scores[i, j])) for i, j in zip(rows, cols) if scores[i, j] >= cfg.min_label_pair]
-    # Divided by the smaller label count: extra labels found on only one sighting (glare, another face
-    # partly visible) do not lower the score. Labels only boost the confidence, never lower it.
-    return sum(score for _, _, score in pairs) / min(len(labels_a), len(labels_b)), pairs
+    return [(int(i), int(j), float(scores[i, j])) for i, j in zip(rows, cols)]
 
 
 def dimensions(observation):
-    """The three dimensions of a sighting, largest first (which one is the height depends on how it lies)."""
+    """Three dimensions in descending order, regardless of which face is up."""
     values = [observation.get(key) for key in ("length_mm", "width_mm", "max_height_mm")]
     return None if any(not v for v in values) else sorted(values, reverse=True)
 
 
-def _dimension_tolerance(value, cfg):
-    return cfg.dimension_tolerance_mm + cfg.dimension_tolerance_fraction * value
-
-
-def _same_face_up(a, b, cfg):
-    height_a, height_b = a.get("max_height_mm"), b.get("max_height_mm")
-    return bool(height_a and height_b and abs(height_a - height_b) <= _dimension_tolerance(max(height_a, height_b), cfg))
-
-
 def compare_identity(a: dict, b: dict, config: CompareConfig | None = None):
-    """Stage 1: barcodes and labels. Returns a dict with
-
-    ``decisive`` (confidence of a shared tracking number, else None), ``rule`` (tracking-number rule or None),
-    ``score`` (label/short-code identity score in [0, 1], or None if there is nothing to compare),
-    ``features``, ``same_face_up``, ``label_pairs`` and ``turn_deg``.
-    """
+    """Compare sticker geometry and appearance after the universal gate."""
     cfg = config or CompareConfig()
-    values_a, values_b = _values(a), _values(b)
-    long_a = {v for v in values_a if len(v) >= LONG_BARCODE}
-    long_b = {v for v in values_b if len(v) >= LONG_BARCODE}
-    result = {"decisive": None, "rule": None, "score": None, "features": {}, "same_face_up": False,
-              "label_pairs": [], "turn_deg": 0}
-    if long_a & long_b:
-        result.update(decisive=cfg.barcode_match_confidence, rule=f"same tracking number {sorted(long_a & long_b)[0]}")
+    labels_a, labels_b = [[item for item in p.get("labels", []) if item.get("boundary") != "barcode_only"]
+                          for p in (a, b)]
+    codes_a, codes_b = _codes(a), _codes(b)
+    result = {"score": None, "features": {}, "label_pairs": [], "barcode_pairs": [], "turn_deg": 0}
+    count = min(len(labels_a), len(labels_b)) + min(len(codes_a), len(codes_b))
+    if not count:
         return result
-    if long_a and long_b and cfg.conflicting_barcode_factor < 1.0:
-        result["rule"] = "different tracking numbers"
-
-    # Labels describe one face. As they can only raise the confidence, they are compared whenever both
-    # sightings show some: labels on different faces simply do not pair up and give no boost.
-    result["same_face_up"] = _same_face_up(a, b, cfg)
-    if not (a.get("labels") and b.get("labels")):
-        return result
-    features = result["features"]
-    short_a, short_b = values_a - long_a, values_b - long_b
-    if short_a and short_b:
-        features["barcode_values"] = len(short_a & short_b) / len(short_a | short_b)
-    best = (-1.0, [], 0)
-    square = all(p.get("length_mm") and p["width_mm"] / p["length_mm"] > cfg.square_ratio for p in (a, b))
-    for quarter_turns in ((0, 1, 2, 3) if square else (0, 2)):
-        score, pairs = _match_labels(a, b, quarter_turns, cfg)
-        if score > best[0]:
-            best = (score, pairs, quarter_turns)
-    features["labels"] = best[0]
-    active = {name: score for name, score in features.items() if cfg.identity_weights[name] > 0}
-    if active:
-        result.update(score=float(np.average(list(active.values()),
-                                             weights=[cfg.identity_weights[name] for name in active])),
-                      label_pairs=[(i, j, round(s, 3)) for i, j, s in best[1]], turn_deg=90 * best[2])
+    for turns in (0, 2):
+        labels = _match_stickers(labels_a, labels_b, turns, cfg)
+        codes = _match_stickers(codes_a, codes_b, turns, cfg, barcode=True)
+        features = {kind: sum(pair[2] for pair in pairs) / len(pairs)
+                    for kind, pairs in (("labels", labels), ("barcodes", codes)) if pairs}
+        score = sum(pair[2] for pair in labels + codes) / count
+        if result["score"] is None or score > result["score"]:
+            result.update(score=score, features=features, label_pairs=labels, barcode_pairs=codes, turn_deg=turns * 90)
     return result
 
 
 def compare_physical(a: dict, b: dict, config: CompareConfig | None = None):
-    """Stage 2: colour, the three dimensions and volume.
-
-    Returns (score, features, colour delta-E or None).
-    """
+    """Section 8.3, the product of the available weighted Gaussian similarities."""
     cfg = config or CompareConfig()
-    features = {}
+    dims_a, dims_b = dimensions(a), dimensions(b)
+    dimension_keys = ("dimension1", "dimension2", "dimension3")
+    features = _similarities(a, b, {"volume_cm3": cfg.volume_tolerance})
+    if "volume_cm3" in features:
+        features["volume"] = features.pop("volume_cm3")
+    if dims_a and dims_b:
+        features.update(_similarities(dict(zip(dimension_keys, dims_a)), dict(zip(dimension_keys, dims_b)),
+                                      dict.fromkeys(dimension_keys, cfg.dimension_tolerance_fraction)))
     color_delta_e = None
     if a.get("color_lab") is not None and b.get("color_lab") is not None:
         color_delta_e = _delta_e(a["color_lab"], b["color_lab"])
         features["color"] = _gauss(color_delta_e, cfg.color_tolerance)
-    dims_a, dims_b = dimensions(a), dimensions(b)
-    if dims_a and dims_b:
-        errors = [(x - y) / _dimension_tolerance(max(x, y), cfg) for x, y in zip(dims_a, dims_b)]
-        features["dimensions"] = _gauss(float(np.sqrt(np.mean(np.square(errors)))), 1.0)
-    if a.get("volume_cm3") and b.get("volume_cm3"):
-        features["volume"] = _gauss(_log_ratio(a["volume_cm3"], b["volume_cm3"]), cfg.volume_tolerance)
     features = {name: score for name, score in features.items() if cfg.weights[name] > 0}
-    if not features:
-        return 0.0, features, color_delta_e
-    weights = np.array([cfg.weights[name] for name in features])
-    logs = np.log(np.maximum(list(features.values()), 1e-6))
-    return float(np.exp(np.sum(weights * logs) / weights.sum())), features, color_delta_e
+    score = prod(value ** cfg.weights[name] for name, value in features.items()) if features else 0.0
+    return score, features, color_delta_e
 
 
 def compare_observations(a: dict, b: dict, config: CompareConfig | None = None):
-    """Confidence in [0, 1] that two parcel sightings are the same package, plus the breakdown.
-
-    Stage 1 (compare_identity): a shared tracking number decides at once. Otherwise stage 2
-    (compare_physical) gives the confidence, raised by matching labels and lowered by the colour veto (and
-    by different tracking numbers if ``conflicting_barcode_factor`` < 1). ``details`` holds ``stage`` ("barcode"/"features"), ``physical``,
-    ``identity`` (the two stage scores), ``features`` (similarity per feature), ``rule`` (the barcode or
-    colour rule that applied, if any), ``same_face_up``, ``label_pairs`` [(label in a, label in b,
-    similarity)] and ``turn_deg`` (the turn of b that fits the labels best).
-    """
+    """Run the report's timestamp, decoded barcode, universal and sticker cascade."""
     cfg = config or CompareConfig()
-    identity = compare_identity(a, b, cfg)
-    physical, features, color_delta_e = compare_physical(a, b, cfg)  # also for a barcode match (comparisons.csv)
-    details = {"stage": "features", "physical": round(physical, 3),
-               "identity": None if identity["score"] is None else round(identity["score"], 3),
-               "features": {k: round(v, 3) for k, v in {**features, **identity["features"]}.items()},
-               "rule": identity["rule"], "same_face_up": identity["same_face_up"],
-               "label_pairs": identity["label_pairs"], "turn_deg": identity["turn_deg"]}
-    physical_parts = _physical_contributions(features, physical, cfg, color_delta_e)
-    if identity["decisive"] is not None:
-        details["breakdown"] = {
-            "stage": "1 - barcode", "confidence": round(identity["decisive"], 3),
-            "steps": [{"step": identity["rule"], "change": round(identity["decisive"], 3)}],
-            "physical_features_not_used": {"score": round(physical, 3), "features": physical_parts}}
-        return identity["decisive"], {**details, "stage": "barcode"}
+    details = {"stage": "features", "physical": None, "identity": None, "features": {},
+               "rule": None, "label_pairs": [], "barcode_pairs": [], "turn_deg": 0}
+    confidence = 0.0
+    if cfg.timestamp_gate and a.get("timestamp") and b.get("timestamp"):
+        first, second = (datetime.fromisoformat(p["timestamp"]) for p in (a, b))
+        if (first.utcoffset() is None) == (second.utcoffset() is None):
+            elapsed = abs((first - second).total_seconds())
+            if 8 < elapsed < 100:
+                details.update(stage="timestamp", rule="timestamp before minimum cycle time")
+    if details["rule"] is None:
+        values_a, values_b = _values(a), _values(b)
+        if values_a and values_b:
+            confidence = float(bool(values_a & values_b))
+            details.update(stage="barcode", rule="same decoded barcode" if confidence else "different decoded barcodes")
+    if details["rule"] is not None:
+        details["breakdown"] = {"stage": details["stage"], "confidence": confidence,
+                                "steps": [{"step": details["rule"], "change": confidence}]}
+        return confidence, details
+
+    physical, features, color_delta_e = compare_physical(a, b, cfg)
+    details["physical"] = round(physical, 3)
     steps = [{"step": "start", "change": 1.0}]
-    steps += [{"step": f"{name} similarity {part['similarity']:.2f}", "change": -part["points_lost"]}
-              for name, part in physical_parts.items()]
-    confidence = physical
-    if identity["score"] is not None:
-        boost = cfg.label_boost * identity["score"] * (1.0 - physical)
-        confidence += boost
-        steps.append({"step": f"label boost (identity score {identity['score']:.2f}, "
-                              f"{len(identity['label_pairs'])} label pair(s))", "change": round(boost, 3)})
-    rules = [identity["rule"]]
-    if color_delta_e is not None and color_delta_e > cfg.color_veto_delta_e:
-        before = confidence
-        confidence *= cfg.color_veto_factor
-        rules.append(f"different colour (delta-E {color_delta_e:.1f})")
-        steps.append({"step": f"colour veto x{cfg.color_veto_factor} (delta-E {color_delta_e:.1f} > "
-                              f"{cfg.color_veto_delta_e})", "change": round(confidence - before, 3)})
-    if identity["rule"]:  # different tracking numbers
-        before = confidence
-        confidence *= cfg.conflicting_barcode_factor
-        steps.append({"step": f"different tracking numbers x{cfg.conflicting_barcode_factor}",
-                      "change": round(confidence - before, 3)})
-    details["rule"] = "; ".join(filter(None, rules)) or None
-    details["breakdown"] = {
-        "stage": "2 - physical features", "confidence": round(confidence, 3),
-        "physical_score": round(physical, 3), "features": physical_parts,
-        "identity": None if identity["score"] is None else {
-            "score": round(identity["score"], 3), "features": {k: round(v, 3) for k, v in identity["features"].items()},
-            "label_pairs": identity["label_pairs"], "turn_deg": identity["turn_deg"]},
-        "steps": steps}
-    return confidence, details
-
-
-def _physical_contributions(features, physical, cfg, color_delta_e):
-    """How much each physical feature contributes to the physical score.
-
-    The score is a weighted geometric mean, i.e. a product of one factor per feature:
-    ``factor = similarity ** (weight / total weight)``. ``points_lost`` splits the gap (1 - score) over the
-    features in proportion to log(factor), so 1 - sum(points_lost) equals the physical score.
-    """
-    if not features:
-        return {}
-    total = sum(cfg.weights[name] for name in features)
-    logs = {name: cfg.weights[name] / total * np.log(max(value, 1e-6)) for name, value in features.items()}
-    log_sum = sum(logs.values())
+    remaining = 1.0
     parts = {}
     for name, value in features.items():
-        part = {"similarity": round(value, 3), "weight": cfg.weights[name],
-                "weight_share": round(cfg.weights[name] / total, 3), "factor": round(float(np.exp(logs[name])), 3),
-                "points_lost": round((1.0 - physical) * logs[name] / log_sum, 3) if log_sum < 0 else 0.0}
-        if name == "color" and color_delta_e is not None:
-            part["delta_e"] = round(color_delta_e, 1)
-        parts[name] = part
-    return parts
+        factor = value ** cfg.weights[name]
+        loss = remaining * (1.0 - factor)
+        remaining *= factor
+        parts[name] = {"similarity": round(value, 3), "weight": cfg.weights[name],
+                       "factor": round(factor, 3), "points_lost": round(loss, 3)}
+        steps.append({"step": f"{name} similarity {value:.2f}", "change": -loss})
+    if "color" in parts:
+        parts["color"]["delta_e"] = round(color_delta_e, 1)
+
+    identity = None
+    confidence = physical
+    if physical < cfg.universal_threshold or not features:
+        details["rule"] = "universal confidence below threshold"
+        confidence = 0.0
+        steps.append({"step": details["rule"], "change": -remaining})
+    else:
+        identity = compare_identity(a, b, cfg)
+        if identity["score"] is not None:
+            boost = (1.0 - physical) * identity["score"]
+            confidence += boost
+            details.update(identity=round(identity["score"], 3), label_pairs=identity["label_pairs"],
+                           barcode_pairs=identity["barcode_pairs"], turn_deg=identity["turn_deg"])
+            steps.append({"step": "sticker boost", "change": boost})
+        features.update(identity["features"])
+    details["features"] = {name: round(value, 3) for name, value in features.items()}
+    details["breakdown"] = {"stage": "universal and sticker features", "confidence": round(confidence, 3),
+                            "physical_score": round(physical, 3), "features": parts,
+                            "identity": identity, "steps": steps}
+    return confidence, details
 
 
 # ---------------------------------------------------------------------------------------- storage
@@ -479,6 +350,8 @@ class ParcelCatalog:
     def __init__(self, config: CompareConfig | None = None, max_age_s: float | None = None,
                  temporal: TemporalConfig | None = None):
         self.config = config or CompareConfig()
+        if temporal is not None:
+            self.config = replace(self.config, timestamp_gate=False)
         self.max_age_s = max_age_s  # teammate's parcelMaxAge; None keeps everything
         self.parcels: list[StoredParcel] = []
         self._next_id = 1
@@ -667,7 +540,7 @@ class ParcelCatalog:
     def iter_comparison_rows(self):
         """Yield every sighting pair in report order without retaining the quadratic report."""
         items = [(p.id, s) for p in self.parcels for s in p.sightings]
-        names = list(self.config.weights) + list(self.config.identity_weights)
+        names = list(self.config.weights) + ["labels", "barcodes"]
         for x in range(len(items)):
             for y in range(x + 1, len(items)):
                 (id_a, a), (id_b, b) = items[x], items[y]
@@ -676,7 +549,7 @@ class ParcelCatalog:
                     "sighting_a": f"{short_name(a.file)}/P{a.parcel_index}", "package_a": id_a,
                     "sighting_b": f"{short_name(b.file)}/P{b.parcel_index}", "package_b": id_b,
                     "same_package": id_a == id_b, "same_frame": a.file == b.file,
-                    "confidence": round(confidence, 3), "stage": details["stage"], "physical": details["physical"],
+                    "confidence": round(confidence, 3), "stage": details["stage"], "physical": details["physical"] if details["physical"] is not None else "",
                     "identity": "" if details["identity"] is None else details["identity"],
                     "rule": details["rule"] or "",
                     **{name: details["features"].get(name, "") for name in names},
@@ -888,7 +761,9 @@ def _check_dataset(dataset):
         raise ValueError(f"Dataset {dataset.name!r} has no empty_conveyor; {record}")
     if not dataset.empty_conveyor.exists():
         raise ValueError(f"Empty-conveyor capture not found: {dataset.empty_conveyor}; {record}")
-    if dataset.speed_mm_s and (dataset.conveyor_transform is None or not dataset.conveyor_transform.is_file()):
+    if dataset.speed_mm_s and dataset.conveyor_transform is None:
+        raise ValueError(f"Dataset {dataset.name!r} needs a conveyor transform for motion correction")
+    if dataset.conveyor_transform is not None and not dataset.conveyor_transform.is_file():
         raise ValueError(f"Conveyor transform not found: {dataset.conveyor_transform}")
     frames = sorted(dataset.input.glob("*.zdf"))
     if not frames:
@@ -932,7 +807,9 @@ def run_dataset(dataset, config: CompareConfig | None = None, max_age_s: float |
     pipeline_args = _pipeline_arguments([dataset.input], out, dataset.empty_conveyor, timings, workers, image_every,
                                         extra)
     if dataset.speed_mm_s:
-        pipeline_args += ["--speed", str(dataset.speed_mm_s), "--conveyor-transform", str(dataset.conveyor_transform)]
+        pipeline_args += ["--speed", str(dataset.speed_mm_s)]
+    if dataset.conveyor_transform is not None:
+        pipeline_args += ["--conveyor-transform", str(dataset.conveyor_transform)]
     code = pipeline_main(pipeline_args)
     if code:
         raise RuntimeError(f"parcel_pipeline exited with code {code}")
@@ -958,7 +835,7 @@ def run_dataset(dataset, config: CompareConfig | None = None, max_age_s: float |
         "comparisons": comparisons,
         "overview_pages": [path.name for path in overview],
         "color_correction": bool(dataset.speed_mm_s),
-        "conveyor_transform": str(dataset.conveyor_transform) if dataset.speed_mm_s else None,
+        "conveyor_transform": str(dataset.conveyor_transform) if dataset.conveyor_transform is not None else None,
         "empty_conveyor": str(dataset.empty_conveyor),
         "started": started.isoformat(timespec="seconds"),
         "finished": datetime.now().isoformat(timespec="seconds"),
@@ -1002,7 +879,7 @@ def list_datasets(datasets):
         extras = []
         if dataset.empty_conveyor is None or not dataset.empty_conveyor.exists():
             extras.append("EMPTY BELT MISSING")
-        if dataset.speed_mm_s and dataset.conveyor_transform is not None:
+        if dataset.conveyor_transform is not None:
             extras.append(dataset.conveyor_transform.name)
         frames = len(list(dataset.input.glob("*.zdf"))) if dataset.input.is_dir() else "missing"
         speed = "UNKNOWN" if dataset.speed_mm_s is None else f"{dataset.speed_mm_s:g}"

@@ -17,8 +17,8 @@ Pipeline (per frame):
      Labels without any barcode (e.g. a handwritten/printed address label) are found from blocks of printed
      text: the paper around the text is grown and kept if it is a compact rectangle that differs in colour
      from its surroundings and, with 3D data, lies on top of a parcel with parcel surface all around it.
-  4. Measure in millimetres with the 3D point cloud: a homography from image pixels to the label's
-     best-fit 3D plane gives width, length and area even where the label edge has no valid points.
+  4. Use the report's four-corner depth and pinhole calculation for sticker size. Label colour
+     is the mean Lab inside the label, with barcode polygons excluded.
 
 Use with ZDF captures from capture_sequence.py (2D+3D frames, or 2D-only frames without 3D features):
     python label_features.py ..\data\zivid\raw\Test-Captures-SpeedTest-Standstill --empty-conveyor ..\data\zivid\raw\Test-Captures-EmptyConveyor-RGB --debug-dir ..\data\zivid\results\label-debug
@@ -40,17 +40,21 @@ import numpy as np
 
 from barcode_scanner import BarcodeObservation, BarcodeScanner, require_frame_2d
 import _feature_path
-from features.barcode_size import measure_barcode_size
+from features.avg_color import average_lab
 from features.decoded_barcode import label_barcode_values
-from features.helpers import _quad_sides
-from features.label_area import measure_label_area
-from features.label_color import measure_label_color
-from features.label_orientation_3d import _quad_angle_deg, measure_label_orientation
-from features.label_print import measure_label_print
-from features.label_size import measure_label_size
+from report_features import measure_sticker_size
 
 
 # --------------------------------------------------------------------------------------------- geometry
+def _quad_sides(quad):
+    return float(np.linalg.norm(quad[1] - quad[0])), float(np.linalg.norm(quad[2] - quad[1]))
+
+
+def _quad_angle_deg(quad):
+    dx, dy = quad[1] - quad[0]
+    return (float(np.degrees(np.arctan2(dy, dx))) + 90) % 180 - 90
+
+
 def _ordered_quad(points):
     """Return 4 corners ordered so that p0->p1 is a long side and p1->p2 a short side."""
     quad = np.asarray(points, dtype=np.float32).reshape(4, 2)
@@ -283,6 +287,13 @@ class ConveyorPlane:
         return cls(np.vstack([x_axis, np.cross(z_axis, x_axis), z_axis]), centroid)
 
     @classmethod
+    def from_transform(cls, camera_to_conveyor):
+        """Use the Studio transform's Z=0 plane, with positive height towards the camera."""
+        rotation = camera_to_conveyor[:3, :3]
+        belt_origin = np.linalg.solve(rotation, -camera_to_conveyor[:3, 3])
+        return cls.from_normal(rotation[2], belt_origin)
+
+    @classmethod
     def from_calibrated_frame(cls, calibrated_frame_class):
         """Reuse the static calibration from the teammate's ``CalibratedFrame.calibrateDepth``
         (its rotation maps the belt normal to +Z, so the normal is the last row)."""
@@ -355,6 +366,12 @@ class Barcode:
     yolo_confidence: float | None = None
     # --barcode-detector yolo-guided only: "decoded", "sdk_candidate_not_decoded" or "missed_by_sdk".
     guided_status: str | None = None
+    yolo_corners_px: np.ndarray | None = field(default=None, repr=False)
+    on_parcel: dict | None = None
+
+    @property
+    def feature_corners_px(self):
+        return self.corners_px if self.yolo_corners_px is None else self.yolo_corners_px
 
     @property
     def decoded(self):
@@ -385,6 +402,8 @@ class Barcode:
             record["yolo_confidence"] = round(self.yolo_confidence, 3)
         if self.guided_status is not None:
             record["guided_status"] = self.guided_status
+        if self.on_parcel is not None:
+            record["on_parcel"] = self.on_parcel
         return record
 
 
@@ -395,15 +414,11 @@ class Label:
     boundary: str
     mask: np.ndarray = field(repr=False)  # bool mask in 2D image resolution
     barcodes: list = field(default_factory=list)
-    paper_lab: list | None = None  # median CIE-LAB colour of the label paper (OpenCV 8-bit scale)
-    dhash: int | None = None  # 64-bit perceptual hash of the rectified label (long side horizontal)
-    dhash_180: int | None = field(default=None, repr=False)  # same label rotated by 180 deg
+    paper_lab: list | None = None  # mean Lab8 colour of the label
     length_mm: float | None = None
     width_mm: float | None = None
-    area_mm2: float | None = None
-    center_xyz_mm: list | None = None
-    orientation_deg: float | None = None  # long axis in conveyor XY (or image if no plane)
     yolo_confidence: float | None = None
+    ink_ratio: float | None = None
 
     @property
     def center_px(self):
@@ -424,16 +439,11 @@ class Label:
             "barcodes": [barcode.to_dict() for barcode in self.barcodes],
             "corners_px": np.round(self.corners_px, 1).tolist(),
             "center_px": np.round(self.center_px, 1).tolist(),
-            "angle_px_deg": round(_quad_angle_deg(self.corners_px), 1),
             "area_px": self.area_px,
             "length_mm": _round(self.length_mm),
             "width_mm": _round(self.width_mm),
-            "area_mm2": _round(self.area_mm2, 0),
-            "center_xyz_mm": None if self.center_xyz_mm is None else [round(v, 1) for v in self.center_xyz_mm],
-            "orientation_deg": _round(self.orientation_deg),
             "paper_lab": None if self.paper_lab is None else [round(v, 1) for v in self.paper_lab],
-            "dhash": None if self.dhash is None else f"{self.dhash:016x}",
-            "dhash_180": None if self.dhash_180 is None else f"{self.dhash_180:016x}",
+            "ink_ratio": _round(self.ink_ratio, 3),
         }
         if self.yolo_confidence is not None:
             record["yolo_confidence"] = round(self.yolo_confidence, 3)
@@ -525,11 +535,12 @@ class LabelDetector:
 
     # ---- public API
     def detect_frame(self, frame, plane: ConveyorPlane | None = None, mapping: PixelMapping | None = None,
-                     xyz=None, bgr=None, heights=None, finite=None, timings=None, yolo_barcodes=(), yolo_labels=()):
+                     xyz=None, bgr=None, heights=None, timings=None, yolo_barcodes=(), yolo_labels=(),
+                     map_barcode_box=None):
         """Detect labels in a ``zivid.Frame`` (2D+3D) or ``zivid.Frame2D`` (no metric features).
 
         ``xyz``/``bgr`` may be passed when the caller already copied the point cloud / 2D image of this frame.
-        ``heights``/``finite`` may reuse this frame's conveyor heights and finite-XYZ mask.
+        ``heights`` may reuse this frame's conveyor height map.
         ``yolo_barcodes``/``yolo_labels`` are this frame's ``yolo_detector.YoloDetection`` boxes for the YOLO modes.
         Frames without a 2D image are rejected; the point-cloud colors are not a substitute for barcode scanning.
         """
@@ -546,22 +557,39 @@ class LabelDetector:
             if self.barcode_detector == "yolo-guided":
                 regions = [_pad_quad(code.corners_px, self.guided_padding) for code in yolo_barcodes]
             with timings.measure("barcode_scan") if timings is not None else nullcontext():
-                observations = (self.scanner.scan(frame_2d) if regions is None
-                                else self.scanner.scan(frame_2d, regions=regions))
-        return self.detect(bgr, observations, xyz=xyz, plane=plane, mapping=mapping, heights=heights, finite=finite,
-                           timings=timings, yolo_barcodes=yolo_barcodes, yolo_labels=yolo_labels)
+                if map_barcode_box is not None:
+                    observations = self.scanner.scan(frame_2d, regions=regions, map_box=map_barcode_box)
+                else:
+                    observations = (self.scanner.scan(frame_2d) if regions is None
+                                    else self.scanner.scan(frame_2d, regions=regions))
+        labels = self.detect(bgr, observations, xyz=xyz, plane=plane, heights=heights,
+                             yolo_barcodes=yolo_barcodes, yolo_labels=yolo_labels)
+        if xyz is not None and labels:
+            mapping = mapping or PixelMapping.from_shapes(bgr.shape, xyz.shape)
+            heights = plane.heights(xyz).astype(np.float32) if heights is None else heights
+            scale = np.array([mapping.col_stride, mapping.row_stride])
+            offset = np.array([mapping.col_offset, mapping.row_offset])
+            belt_distance = abs(float(plane.normal @ plane.centroid))
+            with timings.measure("sticker_size") if timings is not None else nullcontext():
+                for label in labels:
+                    if label.boundary != "barcode_only":
+                        label.length_mm, label.width_mm = measure_sticker_size(
+                            (label.corners_px - offset) / scale, heights, frame, belt_distance)
+                    for barcode in label.barcodes:
+                        barcode.length_mm, barcode.height_mm = measure_sticker_size(
+                            (barcode.feature_corners_px - offset) / scale, heights, frame, belt_distance)
+        return labels
 
     def detect(self, bgr, observations, xyz=None, plane: ConveyorPlane | None = None,
-               mapping: PixelMapping | None = None, heights=None, finite=None, timings=None, yolo_barcodes=(),
-               yolo_labels=()):
+               heights=None, yolo_barcodes=(), yolo_labels=()):
         """Build labels around the SDK barcode ``observations`` of the BGR image they were detected in.
 
         ``observations`` are ``barcode_scanner.BarcodeObservation`` results for this image (from
         ``BarcodeScanner.scan``; tests may supply them directly). No barcode is detected or decoded here.
-        ``xyz`` (H3, W3, 3) in mm enables metric features and needs the conveyor ``plane`` (from the empty belt).
+        ``xyz`` and the conveyor ``plane`` provide surface support for label detection.
         """
-        if xyz is not None and plane is None:
-            raise ValueError("The xyz point cloud needs the conveyor plane (ConveyorPlane.fit_empty_belt).")
+        if (xyz is None) != (plane is None):
+            raise ValueError("Provide the xyz point cloud and conveyor plane together.")
         if bgr.ndim != 3 or bgr.shape[2] != 3:
             raise ValueError("Expected a BGR image with shape (H, W, 3).")
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
@@ -583,9 +611,9 @@ class LabelDetector:
             diagnostics.record("labels", "ink_mask", image=ink,
                                explanation="Black-hat print mask used to exclude ink from paper estimates.")
         if self.label_detector == "yolo":
-            labels = self._yolo_labels(gray, paper_lab, ink, barcodes, unconfirmed, yolo_labels)
+            labels = self._yolo_labels(gray.shape, barcodes, unconfirmed, yolo_labels)
         else:
-            labels = self._build_labels(gray, paper_lab, ink, barcodes, unconfirmed)
+            labels = self._build_labels(gray.shape, paper_lab, barcodes, unconfirmed)
         if self.config.find_text_labels and self.label_detector == "heuristic":
             surface = None
             if xyz is not None:
@@ -594,24 +622,15 @@ class LabelDetector:
                 with np.errstate(invalid="ignore"):
                     on_parcel = (heights > self.config.min_surface_height_mm).astype(np.uint8)
                 surface = cv2.resize(on_parcel, (bgr.shape[1], bgr.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
-            with timings.measure("text_labels") if timings is not None else nullcontext():
-                labels += self._find_text_labels(gray, paper_lab, ink, labels, surface)
+            labels += self._find_text_labels(gray, paper_lab, ink, labels, surface)
         self._link_candidates(labels)
 
-        if xyz is not None:
-            mapping = mapping or PixelMapping.from_shapes(bgr.shape, xyz.shape)
-            if finite is None:
-                finite = np.all(np.isfinite(xyz), axis=2)
-            with timings.measure("label_geometry") if timings is not None else nullcontext():
-                for label in labels:
-                    self._measure(label, xyz, mapping, plane, finite)
-        elif plane is not None:
-            raise ValueError("A conveyor plane needs the xyz point cloud.")
-        lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+        barcode_boxes = [code.feature_corners_px for label in labels for code in label.barcodes]
         for label in labels:
-            measure_label_color(label, lab)
-            if label.orientation_deg is None:
-                label.orientation_deg = _quad_angle_deg(label.corners_px)
+            if label.boundary != "barcode_only":
+                label.paper_lab = average_lab(bgr, label.corners_px, barcode_boxes)
+                if label.mask.any():
+                    label.ink_ratio = float(ink[label.mask].mean())
         return labels
 
     # ---- steps 1-2: SDK results and their rotated outlines
@@ -687,6 +706,7 @@ class LabelDetector:
                          None)
             if match is not None:
                 match.source, match.yolo_confidence, match.guided_status = "zivid+yolo", detection.confidence, "decoded"
+                match.yolo_corners_px = detection.corners_px
                 counts["decoded"] += 1
                 continue
             candidate = next((b for b in unconfirmed if _point_in_quad(b.center_px, region)), None)
@@ -715,7 +735,7 @@ class LabelDetector:
                 record["guided_status"] = barcode.guided_status or "sdk_only"
         return barcodes + found, unconfirmed
 
-    def _yolo_labels(self, gray, paper_lab, ink, barcodes, unconfirmed, detections):
+    def _yolo_labels(self, shape, barcodes, unconfirmed, detections):
         """Labels from the YOLO label boxes; each code joins the box containing its centre.
 
         Decoded or YOLO codes outside every box keep a barcode + quiet-zone label (as in the heuristic mode);
@@ -724,16 +744,14 @@ class LabelDetector:
         labels = []
         for detection in detections:
             quad = _ordered_quad(detection.corners_px)
-            labels.append(Label(quad, "yolo", _fill_quad(gray.shape, quad), yolo_confidence=detection.confidence))
+            labels.append(Label(quad, "yolo", _fill_quad(shape, quad), yolo_confidence=detection.confidence))
         confirmed = {id(barcode) for barcode in barcodes}
         for barcode in barcodes + unconfirmed:
             owner = next((label for label in labels if _point_in_quad(barcode.center_px, label.corners_px)), None)
             if owner is not None:
                 owner.barcodes.append(barcode)
             elif id(barcode) in confirmed:
-                labels.append(self._barcode_only_label(gray.shape, barcode))
-        for label in labels:
-            self._describe(gray, paper_lab, ink, label)
+                labels.append(self._barcode_only_label(shape, barcode))
         return labels
 
     def _barcode_only_label(self, shape, barcode):
@@ -768,7 +786,7 @@ class LabelDetector:
         return "\n".join(lines)
 
     # ---- step 3: label regions
-    def _build_labels(self, gray, paper_lab, ink, barcodes, unconfirmed):
+    def _build_labels(self, shape, paper_lab, barcodes, unconfirmed):
         labels = []
         order = sorted(barcodes, key=lambda b: -np.prod(_quad_sides(b.corners_px)))
         for barcode in order:
@@ -776,15 +794,13 @@ class LabelDetector:
             if owner is not None:
                 owner.barcodes.append(barcode)
                 continue
-            labels.append(self._find_label(gray.shape, paper_lab, barcode))
-        labels = self._grow_labels(gray.shape, paper_lab, labels)
+            labels.append(self._find_label(shape, paper_lab, barcode))
+        labels = self._grow_labels(shape, paper_lab, labels)
         # Undecoded SDK candidates may be false detections, so they may join a found label but never create one.
         for barcode in unconfirmed:
             owner = next((label for label in labels if _point_in_quad(barcode.center_px, label.corners_px)), None)
             if owner is not None and owner.boundary == "paper_region":
                 owner.barcodes.append(barcode)
-        for label in labels:
-            self._describe(gray, paper_lab, ink, label)
         return labels
 
     def _find_label(self, shape, paper_lab, barcode):
@@ -1093,12 +1109,9 @@ class LabelDetector:
                         owner.barcodes += other.barcodes
                         labels[:] = [label for label in labels if label is not other]
                         found[:] = [label for label in found if label is not other]
-                    self._describe(gray, paper_lab, ink, owner)
                 else:
                     found.append(Label(quad, "paper_region", mask, []))
                 break
-        for label in found:
-            self._describe(gray, paper_lab, ink, label)
         return found
 
     def _trace_text_candidate(self, gray, rect, status, explanation, **details):
@@ -1114,62 +1127,6 @@ class LabelDetector:
                           (0, 200, 0) if status == "completed" else (0, 128, 255), 2)
         diagnostics.record("labels", "text_label_candidate", image=image, status=status,
                            explanation=explanation, seed_bbox_px=[x, y, width, height], **details)
-
-    def _describe(self, gray, paper_lab, ink, label):
-        measure_label_print(label, gray)
-
-
-    # ---- step 4: metric features
-    def _measure(self, label, xyz, mapping, plane, finite=None):
-        cloud_mask = mapping.mask_to_cloud(label.mask, xyz.shape)
-        valid = cloud_mask & (np.all(np.isfinite(xyz), axis=2) if finite is None else finite)
-        points = xyz[valid].astype(np.float64)
-        if len(points) < 12:
-            diagnostics = getattr(self, "diagnostics", None)
-            if diagnostics is not None and diagnostics.wants("labels"):
-                diagnostics.record("labels", "label_3d_measurement", image=label.mask, status="fallback",
-                                    explanation="Fewer than 12 valid mapped 3D points; metric features unavailable.",
-                                    valid_points=len(points))
-            return
-        rows, cols = np.nonzero(valid)
-        pixels = np.column_stack([cols * mapping.col_stride + mapping.col_offset,
-                                  rows * mapping.row_stride + mapping.row_offset]).astype(np.float32)
-        centroid = np.median(points, axis=0)
-        _, _, vh = np.linalg.svd(points - centroid, full_matrices=False)
-        axes = vh[:2]
-        plane_uv = (points - centroid) @ axes.T
-        homography, inliers = cv2.findHomography(pixels, plane_uv, cv2.RANSAC, 3.0)
-        if homography is None:
-            diagnostics = getattr(self, "diagnostics", None)
-            if diagnostics is not None and diagnostics.wants("labels"):
-                diagnostics.record("labels", "label_3d_measurement", image=label.mask, status="fallback",
-                                    explanation="RANSAC could not fit the image-to-label-plane homography.",
-                                    mapped_points=len(points), ransac_threshold_px=3.0)
-            return
-
-        def to_label_plane(quad):
-            return cv2.perspectiveTransform(quad.reshape(-1, 1, 2).astype(np.float64), homography).reshape(-1, 2)
-
-        def to_xyz(uv):
-            return centroid + uv @ axes
-
-        corners_uv = to_label_plane(label.corners_px)
-        measure_label_size(label, corners_uv)
-        measure_label_area(label, corners_uv)
-        label.center_xyz_mm = to_xyz(corners_uv.mean(axis=0)).tolist()
-        for barcode in label.barcodes:
-            measure_barcode_size(barcode, to_label_plane(barcode.corners_px))
-        if plane is not None:
-            measure_label_orientation(label, corners_uv, to_xyz, plane)
-        diagnostics = getattr(self, "diagnostics", None)
-        if diagnostics is not None and diagnostics.wants("labels"):
-            diagnostics.record("labels", "label_3d_measurement", image=label.mask,
-                               explanation="Mapped label points, fitted plane and RANSAC image-to-plane homography.",
-                               mapped_points=len(points),
-                               homography_inliers=0 if inliers is None else int(inliers.sum()),
-                               label_length_mm=label.length_mm, label_width_mm=label.width_mm,
-                               center_xyz_mm=label.center_xyz_mm, orientation_deg=label.orientation_deg)
-
 
 # --------------------------------------------------------------------------------------- helpers
 def _quad_iou(a, b):
@@ -1225,33 +1182,6 @@ def _edge_support(plane, edge, inward, step, threshold, weights, tolerance=2):
     if best is None or not np.isfinite(best).any():
         return 0.0
     return float(np.mean(best[np.isfinite(best)] >= threshold))
-
-
-def hash_distance(a: Label, b: Label):
-    """Hamming distance (0-64) between label hashes; a label seen upside down still matches."""
-    return min(bin(a.dhash ^ b.dhash).count("1"), bin(a.dhash_180 ^ b.dhash).count("1"))
-
-
-def label_similarity(a: Label, b: Label, size_tolerance_mm=10.0):
-    """Heuristic similarity in [0, 1] for re-identification (weights are not yet calibrated).
-
-    Decoded barcode values dominate: a shared value gives 1.0, only different values give 0.0.
-    Without values, compare label size (mm), print layout (dHash) and paper colour.
-    """
-    if a.texts and b.texts:
-        return 1.0 if set(a.texts) & set(b.texts) else 0.0
-    scores, weights = [], []
-    if a.length_mm is not None and b.length_mm is not None:
-        size_error = abs(a.length_mm - b.length_mm) + abs(a.width_mm - b.width_mm)
-        scores.append(float(np.exp(-size_error / size_tolerance_mm)))
-        weights.append(0.4)
-    if a.dhash is not None and b.dhash is not None:
-        scores.append(max(0.0, 1.0 - hash_distance(a, b) / 32.0))
-        weights.append(0.4)
-    if a.paper_lab is not None and b.paper_lab is not None:
-        scores.append(float(np.exp(-np.linalg.norm(np.subtract(a.paper_lab, b.paper_lab)) / 15.0)))
-        weights.append(0.2)
-    return float(np.average(scores, weights=weights)) if scores else 0.0
 
 
 def draw_labels(bgr, labels):
@@ -1364,8 +1294,8 @@ def main(argv=None):
                     labels = detector.detect_frame(frame, plane=fixed_plane, xyz=xyz, bgr=bgr)
             print(f"{path.name}: {len(labels)} label(s)" + (" (2D-only frame: no 3D features)" if frame_2d_only else ""))
             for index, label in enumerate(labels):
-                size = (f"{label.length_mm:.0f} x {label.width_mm:.0f} mm, {label.area_mm2 / 100:.0f} cm2"
-                        if label.area_mm2 is not None else f"{label.area_px} px")
+                size = (f"{label.length_mm:.0f} x {label.width_mm:.0f} mm"
+                        if label.length_mm is not None else f"{label.area_px} px")
                 codes = ", ".join(f"{b.format}:{b.text}" if b.decoded else f"<unconfirmed {b.kind}>"
                                   for b in label.barcodes) or "no barcode"
                 print(f"  L{index} [{label.boundary}] {size} | {codes}")

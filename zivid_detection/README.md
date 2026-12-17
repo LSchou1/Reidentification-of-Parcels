@@ -259,7 +259,7 @@ After capture, build the catalog separately. This needs a **3D empty-belt ZDF**,
 python parcel_catalog.py --input ..\data\zivid\raw\Results-Live --empty-conveyor ..\data\zivid\raw\Test-Captures-EmptyConveyor-RGB --output-dir ..\data\zivid\results\Results-Live-Report --reset
 ```
 
-Re-record that RGB/3D reference if the camera moved. For moving-belt colour correction, use a configured dataset
+Re-record that RGB/3D reference if the camera moved. A Studio transform supplies the belt plane, including at a speed of zero. For moving-belt colour correction, use a configured dataset
 or the offline pipeline's `--speed`/`--conveyor-transform` options (section 4).
 
 The old continuous runner's `--empty-conveyor`, `--workers`, `--queue-size`, `--save-frames`/`--no-save-frames`,

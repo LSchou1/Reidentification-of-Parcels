@@ -68,6 +68,7 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 import json
 import multiprocessing
 from multiprocessing.util import Finalize
@@ -80,14 +81,13 @@ import numpy as np
 
 import _feature_path
 from features.decoded_barcode import parcel_barcode_values
-from features.label_placement import label_placement_on_parcel
-from features.parcel_color import material_color
-from features.parcel_position import _image_bbox
 from features.timestamp import frame_timestamp
 from capture_sequence import build_parser, run, validate_arguments
 from label_features import (ConveyorPlane, Label, LabelDetector, PixelMapping, _fill_quad, draw_candidates,
                             draw_labels, frame_bgr)
 from parcel_features import Parcel, ParcelConfig, background_mask, empty_belt_mismatch, extract_parcels
+from report_features import measure_parcel_color, sticker_pose
+from report_preprocessing import align_cloud_color, register_barcode_box
 from yolo_detector import DetectorOptions, YoloDetector, add_detector_arguments, detector_options, select
 
 
@@ -157,7 +157,7 @@ class FrameAnalysis:
     bgr: np.ndarray = field(repr=False)
     mapping: PixelMapping = field(repr=False)
     barcode_candidates: list = field(default_factory=list, repr=False)  # LabelDetector.candidates (debug)
-    color_correction: dict | None = None  # conveyor_color.corrected_cloud_bgr info, when --speed is used
+    color_correction: dict | None = None  # motion correction info when --speed is used
     partial_parcels: list = field(default_factory=list)  # PartialParcel: cut off by the view edge, not catalogued
     detectors: dict | None = None  # methods/YOLO provenance when a YOLO detector option is used
     yolo_detections: list = field(default_factory=list, repr=False)  # all YoloDetection boxes of the frame
@@ -178,6 +178,12 @@ class FrameAnalysis:
     def _partial_dict(self, partial):
         return {**partial.to_dict(),
                 "image_bbox_px": _image_bbox(partial.contour, self.mapping)}
+
+
+def _image_bbox(contour, mapping):
+    scale = np.array([mapping.col_stride, mapping.row_stride, mapping.col_stride, mapping.row_stride])
+    offset = np.array([mapping.col_offset, mapping.row_offset, 0, 0])
+    return np.round(np.array(cv2.boundingRect(contour)) * scale + offset).astype(int).tolist()
 
 
 def assign_labels(parcels: list[Parcel], labels: list[Label], mapping: PixelMapping, cloud_shape,
@@ -225,7 +231,6 @@ class FrameAnalyzer:
         self.label_detector.diagnostics = diagnostics
         self.parcel_config = parcel_config or ParcelConfig()
         self.color_correction = color_correction
-        self._color_warned = False
         self.timings = timings or StageTimings()
         self.diagnostics = diagnostics
         self.yolo = YoloDetector(self.detectors.yolo) if self.detectors.uses_yolo else None
@@ -235,32 +240,17 @@ class FrameAnalyzer:
 
     def _cloud_bgr(self, frame, point_cloud, xyz):
         cloud_bgr = cv2.cvtColor(point_cloud.copy_data("bgra_srgb"), cv2.COLOR_BGRA2BGR)
-        if self.color_correction is None:
+        if self.color_correction is None or not self.color_correction[0]:
             if self.diagnostics is not None and self.diagnostics.wants("color"):
                 self.diagnostics.record("color", "motion_correction", image=cloud_bgr, status="not applicable",
                                         explanation="No moving-belt correction was configured.")
-            return cloud_bgr, None
-        from conveyor_color import corrected_cloud_bgr
-
-        speed, camera_to_conveyor = self.color_correction
-        try:
-            corrected, info = corrected_cloud_bgr(frame, speed, camera_to_conveyor, cloud_bgr, xyz)
-            if self.diagnostics is not None and self.diagnostics.wants("color"):
-                self.diagnostics.record("color", "motion_correction",
-                                        image=np.hstack([cloud_bgr, corrected]),
-                                        explanation="Raw cloud colours (left); corrected colours (right).",
-                                        **info)
-            return corrected, info
-        except Exception as error:  # keep analysing with the raw colors rather than dropping the frame
-            if not self._color_warned:
-                print(f"WARNING: color correction failed, using uncorrected colors: {error}", file=sys.stderr,
-                      flush=True)
-                self._color_warned = True
-            if self.diagnostics is not None and self.diagnostics.wants("color"):
-                self.diagnostics.record("color", "motion_correction", image=cloud_bgr, status="fallback",
-                                        explanation=f"Correction failed; raw colours were retained: {error}",
-                                        speed_mm_s=float(speed), error=str(error))
-            return cloud_bgr, {"applied": False, "speed_mm_s": float(speed), "error": str(error)}
+            return cloud_bgr, None, None
+        speed, transform = self.color_correction
+        corrected, source_pixels, info = align_cloud_color(frame, xyz, cloud_bgr, speed, transform)
+        if self.diagnostics is not None and self.diagnostics.wants("color"):
+            self.diagnostics.record("color", "motion_correction", image=np.hstack([cloud_bgr, corrected]),
+                                    explanation="Raw cloud colours (left) and corrected colours (right).", **info)
+        return corrected, source_pixels, info
 
     def release(self):
         """Release the Zivid barcode detector; call before the zivid.Application is released."""
@@ -269,7 +259,9 @@ class FrameAnalyzer:
     @classmethod
     def from_empty_conveyor(cls, empty_frame, **kwargs):
         xyz = empty_frame.point_cloud().copy_data("xyz")
-        plane = ConveyorPlane.fit_empty_belt(xyz)
+        calibration = kwargs.get("color_correction")
+        plane = (ConveyorPlane.from_transform(calibration[1]) if calibration is not None
+                 else ConveyorPlane.fit_empty_belt(xyz))
         config = kwargs.get("parcel_config") or ParcelConfig()
         analyzer = cls(plane=plane, ignore_mask=background_mask(xyz, plane, config), **kwargs)
         analyzer.empty_heights = plane.heights(xyz).astype(np.float32)
@@ -278,7 +270,8 @@ class FrameAnalyzer:
             valid_heights = analyzer.empty_heights[np.isfinite(analyzer.empty_heights)]
             residuals = np.abs(valid_heights)
             diagnostics.record("calibration", "empty_belt_plane", image=analyzer.empty_heights,
-                               explanation="Empty-belt heights from the fitted conveyor plane.",
+                               explanation="Empty-belt heights in conveyor coordinates.",
+                               source="studio_transform" if calibration is not None else "empty_belt_fit",
                                centroid_xyz_mm=plane.centroid, normal_xyz=plane.normal,
                                valid_points=int(valid_heights.size),
                                within_4mm_fraction=float(np.mean(residuals <= 4.0)) if residuals.size else 0.0,
@@ -296,13 +289,12 @@ class FrameAnalyzer:
         with self.timings.measure("copy_xyz"):
             xyz = point_cloud.copy_data("xyz")
         with self.timings.measure("color_correction"):
-            cloud_bgr, color_info = self._cloud_bgr(frame, point_cloud, xyz)
+            cloud_bgr, source_pixels, color_info = self._cloud_bgr(frame, point_cloud, xyz)
         with self.timings.measure("finite_mask"):
             finite = np.all(np.isfinite(xyz), axis=2)
         plane = self.plane
         with self.timings.measure("shared_maps"):
-            heights = plane.heights(xyz)
-            color_lab = cv2.cvtColor(cloud_bgr, cv2.COLOR_BGR2LAB)
+            heights = plane.heights(xyz).astype(np.float32)
         ignore_mask = self.ignore_mask
         if ignore_mask is not None:
             mismatch = empty_belt_mismatch(heights, ignore_mask.shape, diagnostics=self.diagnostics)
@@ -311,9 +303,13 @@ class FrameAnalyzer:
                                    "record a new one with: python capture_sequence.py --count 1 --output-dir <folder>")
         bgr = frame_bgr(frame)  # rejects frames without a Zivid 2D image
         mapping = PixelMapping.from_shapes(bgr.shape, xyz.shape)
+        map_barcode_box = None
+        if source_pixels is not None:
+            bgr = cv2.resize(cloud_bgr, (bgr.shape[1], bgr.shape[0]), interpolation=cv2.INTER_LINEAR)
+            map_barcode_box = partial(register_barcode_box, source_pixels=source_pixels, mapping=mapping)
         if self.diagnostics is not None and self.diagnostics.wants("calibration"):
             self.diagnostics.record("calibration", "input_and_mapping", image=bgr,
-                                    explanation="Full-resolution input; point-cloud/image mapping recorded.",
+                                    explanation="Analysis image and its point-cloud pixel mapping.",
                                     image_shape=bgr.shape[:2], cloud_shape=xyz.shape[:2],
                                     row_stride=mapping.row_stride, col_stride=mapping.col_stride,
                                     row_offset=mapping.row_offset, col_offset=mapping.col_offset,
@@ -331,18 +327,19 @@ class FrameAnalyzer:
             with self.timings.measure("yolo_inference"):
                 detections = self.yolo.detect(bgr, floor)
         regions = None
+        parcel_boxes = []
         region_dilation_px = (0, 0)
         if options.parcel == "yolo":
-            regions = [mapping.mask_to_cloud(_fill_quad(bgr.shape, d.corners_px), xyz.shape)
-                       for d in select(detections, "parcel", yolo_cfg.confidence)]
+            parcel_boxes = [d.corners_px for d in select(detections, "parcel", yolo_cfg.confidence)]
+            regions = [mapping.mask_to_cloud(_fill_quad(bgr.shape, box), xyz.shape) for box in parcel_boxes]
             region_dilation_px = (round(_YOLO_OUTLINE_DILATION_IMAGE_PX / mapping.row_stride),
                                   round(_YOLO_OUTLINE_DILATION_IMAGE_PX / mapping.col_stride))
         with self.timings.measure("parcel_extraction"):
-            partial = []
-            parcels = extract_parcels(xyz, plane, cloud_bgr, self.parcel_config, ignore_mask,
-                                     heights=heights.astype(np.float32), color_lab=color_lab, partial=partial,
+            partial_parcels = []
+            parcels = extract_parcels(xyz, plane, config=self.parcel_config, ignore_mask=ignore_mask,
+                                     heights=heights, partial=partial_parcels,
                                      regions=regions, diagnostics=self.diagnostics,
-                                     region_dilation_px=region_dilation_px)
+                                     region_dilation_px=region_dilation_px, frame=frame)
 
         yolo_barcodes = () if options.barcode == "api" else select(
             detections, "barcode", yolo_cfg.guided_confidence if options.barcode in ("yolo-guided", "hybrid")
@@ -350,35 +347,49 @@ class FrameAnalyzer:
         yolo_labels = select(detections, "label", yolo_cfg.confidence) if options.label == "yolo" else ()
         with self.timings.measure("labels_total"):
             labels = self.label_detector.detect_frame(frame, plane=plane, mapping=mapping, xyz=xyz, bgr=bgr,
-                                                     heights=heights, finite=finite, timings=self.timings,
-                                                     yolo_barcodes=yolo_barcodes, yolo_labels=yolo_labels)
+                                                     heights=heights, timings=self.timings,
+                                                     yolo_barcodes=yolo_barcodes, yolo_labels=yolo_labels,
+                                                     map_barcode_box=map_barcode_box)
         with self.timings.measure("label_assignment"):
             assigned, unassigned = assign_labels(parcels, labels, mapping, xyz.shape,
                                                  diagnostics=self.diagnostics)
-        with self.timings.measure("material_color"):
-            for index, (parcel, parcel_labels) in enumerate(zip(parcels, assigned)):
-                material_color(parcel, parcel_labels, cloud_bgr, mapping, color_lab=color_lab,
-                               diagnostics=self.diagnostics, parcel_index=index)
-        if not parcels and self.diagnostics is not None and self.diagnostics.wants("assembly"):
-            self.diagnostics.record("assembly", "material_color", status="not applicable",
-                                    explanation="No whole parcels were available for material-colour estimation.")
-
+        scale = np.array([mapping.col_stride, mapping.row_stride])
+        offset = np.array([mapping.col_offset, mapping.row_offset])
         timestamp = frame_timestamp(frame)
-        observations = [
-            ParcelObservation(parcel, parcel_labels, timestamp,
-                              [label_placement_on_parcel(label, parcel, mapping) for label in parcel_labels],
-                              _image_bbox(parcel.contour, mapping))
-            for parcel, parcel_labels in zip(parcels, assigned)
-        ]
+        barcode_boxes = [barcode.feature_corners_px
+                         for label in labels for barcode in label.barcodes]
+        sticker_boxes = barcode_boxes + [label.corners_px for label in labels if label.boundary != "barcode_only"]
+        cloud_stickers = [(box - offset) / scale for box in sticker_boxes]
+        observations = []
+        for index, (parcel, parcel_labels) in enumerate(zip(parcels, assigned)):
+            measure_parcel_color(parcel, cloud_bgr, cloud_stickers)
+            if self.diagnostics is not None and self.diagnostics.wants("assembly"):
+                self.diagnostics.record("assembly", "material_color", parcel=index, color_lab=parcel.color_lab,
+                                        explanation="Mean Lab after excluding label and barcode polygons.")
+            if parcel.region_index is not None:
+                parcel_box = parcel_boxes[parcel.region_index]
+            else:
+                outline_px = parcel.contour.reshape(-1, 2) * scale + offset
+                parcel_box = cv2.boxPoints(cv2.minAreaRect(outline_px.astype(np.float32)))
+            poses = []
+            for label in parcel_labels:
+                poses.append(None if label.boundary == "barcode_only" else sticker_pose(parcel_box, label.corners_px))
+                for barcode in label.barcodes:
+                    box = barcode.feature_corners_px
+                    barcode.on_parcel = sticker_pose(parcel_box, box)
+            observations.append(ParcelObservation(parcel, parcel_labels, timestamp, poses,
+                                                  _image_bbox(parcel.contour, mapping)))
         if self.diagnostics is not None and self.diagnostics.wants("assembly"):
             self.diagnostics.record(
                 "assembly", "label_placement_on_parcel",
                 status="completed" if any(observation.labels for observation in observations) else "no candidates",
-                explanation="Label centre fractions in the parcel's 2D bounding box and angle relative to the parcel.",
-                poses={f"P{index}": observation.label_poses
-                       for index, observation in enumerate(observations) if observation.labels})
+                explanation="Sticker centre fractions and relative angle in the parcel's 2D bounding box.",
+                poses={f"P{index}": {
+                    "labels": observation.label_poses,
+                    "barcodes": [barcode.on_parcel for label in observation.labels for barcode in label.barcodes],
+                } for index, observation in enumerate(observations) if observation.labels})
         analysis = FrameAnalysis(observations, unassigned, timestamp, bgr, mapping,
-                                 list(self.label_detector.candidates), color_info, partial, self._detector_record(),
+                                 list(self.label_detector.candidates), color_info, partial_parcels, self._detector_record(),
                                  detections)
         if self.diagnostics is not None:
             from report_figures import _assignment, _segmentation
@@ -387,10 +398,10 @@ class FrameAnalyzer:
                 self.diagnostics.record(
                     "parcels", "segmentation_and_filtering", image=_segmentation(
                         self, analysis, {"heights": heights, "cloud_bgr": cloud_bgr, "regions": regions}),
-                    status="completed" if parcels or partial else "no candidates",
+                    status="completed" if parcels or partial_parcels else "no candidates",
                     explanation="Final whole/partial contours after height filtering, morphology, edge checks and "
                                 "minimum-area filtering.",
-                    whole_parcels=len(parcels), partial_parcels=len(partial),
+                    whole_parcels=len(parcels), partial_parcels=len(partial_parcels),
                     min_area_mm2=self.parcel_config.min_area_mm2,
                     detector=options.parcel)
             if self.diagnostics.wants("barcodes"):
@@ -749,7 +760,7 @@ def make_analyzer(empty_conveyor: Path, color_correction: tuple | None = None,
 
         speed, transform = color_correction
         color_correction = (speed, load_transform(transform))
-        print(f"Moving-belt color correction at {speed:g} mm/s with {transform}", flush=True)
+        print(f"Studio conveyor calibration from {transform} at {speed:g} mm/s", flush=True)
     import zivid
 
     with zivid.Frame(empty_conveyor) as empty_frame:
@@ -774,7 +785,7 @@ def main(argv=None):
               file=sys.stderr)
         return 1
     color_correction = None
-    if args.speed:
+    if args.conveyor_transform is not None:
         if not args.conveyor_transform.is_file():
             print(f"Conveyor transform not found: {args.conveyor_transform}", file=sys.stderr)
             return 1

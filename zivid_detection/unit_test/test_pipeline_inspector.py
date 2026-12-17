@@ -95,7 +95,7 @@ class InspectorTests(unittest.TestCase):
         self.assertTrue(_same_parcel_features(current, [observation()]))
         current[0]["labels"] = [{"boundary": "paper_region", "texts": ["PKG"], "corners_px": [[0, 0]],
                                  "length_mm": 10.0, "width_mm": 8.0, "paper_lab": [230, 128, 128],
-                                 "dhash": "1", "dhash_180": "1",
+                                 "ink_ratio": 0.3,
                                  "on_parcel": {"center_uv": [0.5, 0.5], "angle_deg": 0.0}}]
         self.assertFalse(_same_parcel_features(current, [dict(observation(), labels=[
             {**current[0]["labels"][0], "corners_px": [[1, 0]]}])]))
@@ -144,6 +144,7 @@ class InspectorTests(unittest.TestCase):
         xyz[40:120, 50:140, 2] = 950.0
         plane = ConveyorPlane.from_normal([0, 0, -1], [0, 0, 1000])
         parcel = extract_parcels(xyz, plane)[0]
+        parcel.volume_cm3 = 123.4
         analysis = SimpleNamespace(parcels=[ParcelObservation(parcel)], partial_parcels=[], unassigned_labels=[],
                                    timestamp=None, color_correction=None)
 

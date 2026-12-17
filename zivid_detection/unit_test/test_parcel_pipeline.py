@@ -15,14 +15,12 @@ import numpy as np
 import _feature_path
 from capture_sequence import capture_loop, parse_arguments as capture_arguments
 from conveyor_color import corrected_cloud_bgr, project, resample_colors, sample_bilinear
-from features.label_color import measure_label_color
-from features.parcel_color import mean_lab
 from label_features import ConveyorPlane, PixelMapping
 from pipeline_diagnostics import DiagnosticTrace
 from yolo_detector import DetectorOptions
 from parcel_features import Parcel, ParcelConfig, background_mask, empty_belt_mismatch, extract_parcels
 from parcel_pipeline import (FrameAnalysis, FrameAnalyzer, ResultWriter, StageTimings, _init_saved_worker, assign_labels, main,
-                             material_color, parse_arguments, saved_frame_results)
+                             parse_arguments, saved_frame_results)
 
 SAMPLE_DIR = Path(__file__).resolve().parents[2] / "data" / "zivid" / "fixtures" / "Standstill-Capture-Baseline"
 EMPTY_DIR = Path(__file__).resolve().parents[2] / "data" / "zivid" / "raw" / "Test-Captures-EmptyConveyor-RGB"
@@ -62,7 +60,7 @@ class ParcelFeatureTests(unittest.TestCase):
         self.assertIn("point cloud is", empty_belt_mismatch(plane.heights(moved[:200]), empty.shape[:2]))
         frame = MagicMock()
         frame.point_cloud.return_value.copy_data.return_value = moved
-        with patch.object(analyzer, "_cloud_bgr", return_value=(np.zeros((300, 400, 3), np.uint8), None)), \
+        with patch.object(analyzer, "_cloud_bgr", return_value=(np.zeros((300, 400, 3), np.uint8), None, None)), \
                 self.assertRaisesRegex(RuntimeError, "does not match this camera placement"):
             analyzer.analyze(frame)
 
@@ -74,34 +72,140 @@ class ParcelFeatureTests(unittest.TestCase):
         self.assertEqual(sorted(round(p.center_px[0]) for p in parcels), [50, 350])
         self.assertEqual(sorted(sorted(p.sides) for p in partial), [["bottom", "left"], ["top"]])
 
-    def test_shared_maps_preserve_parcel_measurements_and_material_color(self):
+    def test_frame_uses_report_measurements_and_yolo_boxes(self):
+        from datetime import datetime
+        from label_features import LabelDetector
+        from features.bounding_cube import parcel_bounding_cube
+        from features.sticker_size import sticker_size
+        from features.volume import parcel_volume
+        from yolo_detector import YoloDetection
+
+        xyz, plane = scene([(60, 65, 110, 150, 40.0)])
+        xyz[80, 85, 2] = 880  # One tall point changes the maximum, not the median.
+        bgr = np.full((300, 400, 3), (10, 30, 120), np.uint8)
+        parcel_box = np.float32([[40, 50], [230, 50], [230, 180], [40, 180]])
+        label_box = np.float32([[100, 90], [160, 90], [160, 130], [100, 130]])
+        barcode_box = np.float32([[140, 99], [151, 99], [151, 119], [140, 119]])
+        cv2.fillConvexPoly(bgr, label_box.astype(int), (220, 220, 220))
+        cv2.fillConvexPoly(bgr, barcode_box.astype(int), (0, 0, 0))
+        frame = MagicMock()
+        frame.info.time_stamp = datetime(2026, 12, 17)
+        frame.point_cloud.return_value.copy_data.return_value = xyz
+        detector = LabelDetector(label_detector="yolo", barcode_detector="yolo")
+        analyzer = FrameAnalyzer(plane, label_detector=detector, detectors=DetectorOptions("yolo", "yolo", "yolo"))
+        analyzer.yolo = MagicMock()
+        analyzer.yolo.detect.return_value = [
+            YoloDetection("parcel", parcel_box, 0.9), YoloDetection("label", label_box, 0.9),
+            YoloDetection("barcode", barcode_box, 0.9)]
+        intrinsics = SimpleNamespace(camera_matrix=SimpleNamespace(fx=1000, fy=1000))
+        with patch.object(parcel_bounding_cube, "estimate_intrinsics", return_value=intrinsics), \
+                patch.object(parcel_volume, "estimate_intrinsics", return_value=intrinsics), \
+                patch.object(sticker_size, "estimate_intrinsics", return_value=intrinsics), \
+                patch("label_features.require_frame_2d"), patch("parcel_pipeline.frame_bgr", return_value=bgr), \
+                patch.object(analyzer, "_cloud_bgr", return_value=(bgr, None, None)):
+            observation = analyzer.analyze(frame).parcels[0]
+
+        record = observation.to_dict()
+        expected_volume = cv2.contourArea(observation.parcel.contour) * 0.96 ** 2 * 40 / 1000
+        self.assertAlmostEqual(record["volume_cm3"], expected_volume, delta=0.05)
+        self.assertEqual(record["max_height_mm"], 120.0)
+        self.assertAlmostEqual(record["length_mm"], 149 * 0.96, delta=0.1)
+        self.assertNotIn("squareness", record)
+        np.testing.assert_array_equal(record["color_lab"], cv2.cvtColor(bgr[:1, :1], cv2.COLOR_BGR2LAB)[0, 0])
+        label = record["labels"][0]
+        self.assertEqual((label["length_mm"], label["width_mm"]), (57.6, 38.4))
+        self.assertIsNotNone(label["ink_ratio"])
+        np.testing.assert_array_equal(label["paper_lab"], cv2.cvtColor(bgr[91:92, 101:102], cv2.COLOR_BGR2LAB)[0, 0])
+        self.assertNotIn("dhash", label)
+        self.assertNotIn("orientation_deg", label)
+        np.testing.assert_allclose(label["on_parcel"]["center_uv"], [90 / 190, 60 / 130])
+        barcode = label["barcodes"][0]
+        self.assertEqual(barcode["on_parcel"]["angle_deg"], -90.0)
+        self.assertEqual(barcode["length_mm"], 19.2)
+
+    def test_studio_transform_and_motion_correction_feed_parcel_and_barcode_analysis(self):
+        from datetime import datetime
+        from barcode_scanner import BarcodeScanner
+        from features import Pre_Processing
+        from features.bounding_cube import parcel_bounding_cube
+        from features.sticker_size import sticker_size
+        from features.volume import parcel_volume
+        from label_features import LabelDetector
+        from yolo_detector import YoloDetection
+
+        rows, cols = np.mgrid[:180, :240].astype(np.float32)
+        z = np.full(rows.shape, 1000, np.float32)
+        z[50:135, 60:150] -= 40
+        xyz = np.dstack([(cols - 120) * z / 1000, (rows - 90) * z / 1000, z])
+        cloud_bgr = np.repeat(rows.astype(np.uint8)[..., None], 3, axis=2)
+        frame = MagicMock()
+        frame.info.time_stamp = datetime(2026, 12, 17)
+        frame.point_cloud.return_value.copy_data.side_effect = {
+            "xyz": xyz, "bgra_srgb": cv2.cvtColor(cloud_bgr, cv2.COLOR_BGR2BGRA),
+        }.__getitem__
+        empty = MagicMock()
+        empty_xyz = xyz.copy()
+        empty_xyz[..., 2] = 1001.0
+        empty.point_cloud.return_value.copy_data.return_value = empty_xyz
+        transform = np.eye(4)
+        transform[2, 3] = -1000
+
+        sdk = MagicMock()
+        result = SimpleNamespace(bounding_box=lambda: SimpleNamespace(x=104, y=70, width=20, height=10))
+        decoded = SimpleNamespace(code=lambda: "PKG-A", code_format=lambda: "code128",
+                                  bounding_box=result.bounding_box, orientation=lambda: SimpleNamespace(x=1, y=0))
+        sdk.detect_linear_codes.return_value = [result]
+        sdk.decode_linear_codes.return_value = [decoded]
+        sdk.read_matrix_codes.return_value = []
+        scanner = BarcodeScanner()
+        detector = LabelDetector(scanner=scanner, label_detector="yolo", barcode_detector="yolo-guided")
+        analyzer = FrameAnalyzer.from_empty_conveyor(
+            empty, color_correction=(200, transform), label_detector=detector,
+            detectors=DetectorOptions("3d", "yolo", "yolo-guided"))
+        analyzer.yolo = MagicMock()
+        label = np.float32([[92, 73], [140, 73], [140, 107], [92, 107]])
+        barcode = np.float32([[104, 89], [124, 89], [124, 99], [104, 99]])
+        analyzer.yolo.detect.return_value = [YoloDetection("label", label, 0.9),
+                                             YoloDetection("barcode", barcode, 0.9)]
+        intrinsics = SimpleNamespace(camera_matrix=SimpleNamespace(fx=1000, fy=1000, cx=120, cy=90),
+                                     distortion=SimpleNamespace(k1=0, k2=0, k3=0, p1=0, p2=0))
+        with (patch.object(Pre_Processing, "estimate_intrinsics", return_value=intrinsics),
+              patch.object(parcel_bounding_cube, "estimate_intrinsics", return_value=intrinsics),
+              patch.object(parcel_volume, "estimate_intrinsics", return_value=intrinsics),
+              patch.object(sticker_size, "estimate_intrinsics", return_value=intrinsics),
+              patch.object(scanner, "_get_detector", return_value=sdk),
+              patch("barcode_scanner.require_frame_2d"),
+              patch("label_features.require_frame_2d"),
+              patch("parcel_pipeline.frame_bgr", return_value=cloud_bgr)):
+            analysis = analyzer.analyze(frame)
+
+        expected, _ = Pre_Processing.resample_colors(xyz, cloud_bgr, 18, np.array([0, 1, 0]), intrinsics)
+        np.testing.assert_array_equal(analysis.bgr, expected)
+        np.testing.assert_array_equal(analyzer.yolo.detect.call_args.args[0], expected)
+        self.assertEqual(analysis.color_correction["delay_ms"], 90.0)
+        self.assertEqual(analysis.color_correction["shift_mm"], 18.0)
+        self.assertEqual(analysis.parcels[0].parcel.max_height_mm, 40.0)
+        sdk.decode_linear_codes.assert_called_once_with([result], None)
+        code = analysis.parcels[0].labels[0].barcodes[0]
+        self.assertEqual((code.source, code.text), ("zivid+yolo", "PKG-A"))
+        self.assertEqual(code.sdk_box_px[1], 89)
+
+    def test_precomputed_height_map_preserves_parcel_segmentation(self):
         xyz, plane = scene([(60, 70, 90, 130, 45.0)])
         xyz[80, 90] = np.nan
-        image = np.random.default_rng(4).integers(0, 256, (*xyz.shape[:2], 3), dtype=np.uint8)
-        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
-        heights = plane.heights(xyz).astype(np.float32)
-        plain = extract_parcels(xyz, plane, image)
-        shared = extract_parcels(xyz, plane, image, heights=heights, color_lab=lab)
+        plain = extract_parcels(xyz, plane)
+        shared = extract_parcels(xyz, plane, heights=plane.heights(xyz).astype(np.float32))
         self.assertEqual(len(plain), 1)
-        for a, b in zip(plain, shared):
-            self.assertEqual(a.to_dict(), b.to_dict())
-            material_color(a, [], image, PixelMapping())
-            material_color(b, [], image, PixelMapping(), color_lab=lab)
-            self.assertEqual(a.to_dict(), b.to_dict())
+        self.assertEqual([p.to_dict() for p in plain], [p.to_dict() for p in shared])
 
-    def test_box_is_measured_in_mm_and_border_objects_are_ignored(self):
+    def test_box_passes_the_area_filter_and_border_objects_are_ignored(self):
         self.assertEqual(ParcelConfig().min_height_mm, 2.0)
         xyz, plane = scene([(100, 100, 60, 120, 50.0), (0, 0, 300, 20, 70.0)])  # box + side rail at the edge
         xyz[120:125, 150:155] = np.nan  # missing points on the box
         parcels = extract_parcels(xyz, plane)
         self.assertEqual(len(parcels), 1)
         parcel = parcels[0]
-        self.assertAlmostEqual(parcel.length_mm, 120, delta=4)
-        self.assertAlmostEqual(parcel.width_mm, 60, delta=4)
         self.assertAlmostEqual(parcel.area_mm2, 7200, delta=500)
-        self.assertAlmostEqual(parcel.max_height_mm, 50, delta=0.5)
-        self.assertAlmostEqual(parcel.volume_cm3, 360, delta=30)
-        self.assertAlmostEqual(abs(parcel.orientation_deg), 0, delta=2)
         self.assertNotIn("area_mm2", parcel.to_dict())
         self.assertNotIn("circumference_mm", parcel.to_dict())
 
@@ -113,7 +217,7 @@ class ParcelFeatureTests(unittest.TestCase):
         partial = []
         parcels = extract_parcels(xyz, plane, partial=partial)
         self.assertEqual(len(parcels), 2)
-        self.assertAlmostEqual(parcels[0].length_mm, 150, delta=5)
+        self.assertAlmostEqual(cv2.boundingRect(parcels[0].contour)[2], 150, delta=5)
         self.assertEqual(len(partial), 1)
         self.assertEqual(partial[0].sides, ["top"])
         self.assertEqual(partial[0].to_dict()["bbox_px"][1], 50)
@@ -134,7 +238,7 @@ class ParcelFeatureTests(unittest.TestCase):
         xyz, _ = scene([(50, 50, 100, 100, 4.0)])
         parcels = extract_parcels(xyz, plane)
         self.assertEqual(len(parcels), 1)
-        self.assertAlmostEqual(parcels[0].max_height_mm, 4.0)
+        self.assertEqual(cv2.boundingRect(parcels[0].contour)[2:], (100, 100))
         ignore = background_mask(empty_xyz, plane)
         xyz, _ = scene([(150, 300, 80, 80, 30.0), (50, 50, 100, 100, 40.0)])
         self.assertEqual(len(extract_parcels(xyz, plane)), 2)
@@ -176,10 +280,9 @@ class ParcelFeatureTests(unittest.TestCase):
         left[95:185, 95:200] = True
         right[95:185, 200:305] = True
         parcels = sorted(extract_parcels(xyz, plane, regions=[left, right]), key=lambda p: p.center_px[0])
-        self.assertEqual([round(p.max_height_mm) for p in parcels], [50, 40])
+        self.assertEqual([round(float(plane.heights(xyz[p.mask]).max())) for p in parcels], [50, 40])
         for parcel in parcels:
-            self.assertAlmostEqual(parcel.length_mm, 100, delta=5)
-            self.assertAlmostEqual(parcel.width_mm, 80, delta=5)
+            self.assertEqual(cv2.boundingRect(parcel.contour)[2:], (100, 80))
 
     def test_isolated_yolo_region_expands_but_overlapping_regions_do_not(self):
         xyz, plane = scene([(80, 100, 80, 80, 40.0)])
@@ -187,8 +290,7 @@ class ParcelFeatureTests(unittest.TestCase):
         tight[95:145, 115:165] = True
         expanded = extract_parcels(xyz, plane, regions=[tight], region_dilation_px=(15, 15))
         self.assertEqual(len(expanded), 1)
-        self.assertAlmostEqual(expanded[0].length_mm, 80, delta=5)
-        self.assertAlmostEqual(expanded[0].width_mm, 80, delta=5)
+        self.assertEqual(cv2.boundingRect(expanded[0].contour)[2:], (80, 80))
 
         overlapping_box = np.zeros(xyz.shape[:2], bool)
         overlapping_box[130:175, 130:175] = True
@@ -205,34 +307,6 @@ class PipelineTests(unittest.TestCase):
                                  partial_parcels=[partial])
         self.assertEqual(analysis.to_dict()["partial_parcels"], [
             {"sides": ["top"], "image_bbox_px": [5, 7, 10, 18]}])
-
-    def test_material_color_includes_white_and_grey_pixels(self):
-        lab = np.array([[[204, 140, 128], [204, 141, 128], [203, 128, 128], [204, 128, 115]]], dtype=np.uint8)
-        parcel = Parcel(contour=np.zeros((1, 1, 2), np.int32), mask=np.ones((1, 4), dtype=bool))
-        image = np.zeros_like(lab)
-        material_color(parcel, [], image, PixelMapping(), color_lab=lab)
-        np.testing.assert_allclose(parcel.color_lab, np.mean(lab, axis=(0, 1)))
-
-    def test_material_color_diagnostics_report_only_the_selected_strategy(self):
-        lab = np.full((2, 2, 3), (150, 128, 128), dtype=np.uint8)
-        parcel = Parcel(contour=np.zeros((1, 1, 2), np.int32), mask=np.ones((2, 2), dtype=bool))
-        trace = DiagnosticTrace(["assembly"])
-
-        material_color(parcel, [], np.zeros_like(lab), PixelMapping(), color_lab=lab, diagnostics=trace)
-
-        events = [event for event in trace.events if event["stage"] == "material_color"]
-        self.assertEqual([event["status"] for event in events], ["completed"])
-
-    def test_mean_lab_uses_all_selected_pixels(self):
-        lab = np.array([[[10, 20, 30], [100, 120, 140], [250, 128, 128]]], dtype=np.uint8)
-        mask = np.array([[True, True, False]])
-        np.testing.assert_allclose(mean_lab(np.zeros_like(lab), mask, lab), [55.0, 70.0, 85.0])
-
-    def test_label_paper_color_uses_mean_including_print(self):
-        lab = np.array([[[10, 20, 30], [100, 120, 140], [250, 128, 128]]], dtype=np.uint8)
-        label = SimpleNamespace(mask=np.array([[True, True, False]]), paper_lab=None)
-        measure_label_color(label, lab)
-        np.testing.assert_allclose(label.paper_lab, [55.0, 70.0, 85.0])
 
     def test_labels_go_to_the_overlapping_parcel_across_resolutions(self):
         xyz, plane = scene([(50, 50, 80, 80, 40.0), (50, 250, 80, 80, 40.0)])

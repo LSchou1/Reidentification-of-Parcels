@@ -9,8 +9,8 @@ team can develop them independently.
 | [model_training](model_training/README.md) | YOLO OBB training, annotation, validation, testing, detection, and Python/MATLAB analysis. |
 | [zivid_detection](zivid_detection/README.md) | Zivid 3D capture, parcel features, barcode detection and catalog matching. |
 | [zxing_decode](zxing_decode/README.md) | Standalone evaluation of saved YOLO barcode boxes with ZXing and the Zivid API. |
-| [features](features/) | One module per extracted parcel/label feature, used by `zivid_detection`. |
-| [legacy](legacy/README.md) | Features and prototypes that do not affect re-identification, kept for re-implementation. |
+| [features](features/) | The report's original preprocessing and feature implementations, used by `zivid_detection`. |
+| [legacy](legacy/README.md) | Original outline experiment kept for reference. |
 | [examples](examples/README.md) | Standalone samples and reference code pieces. |
 
 Each module has its own README with setup instructions, commands and tests.

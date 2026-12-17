@@ -4,6 +4,8 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -14,9 +16,8 @@ from label_features import (
     ConveyorPlane,
     DetectorConfig,
     LabelDetector,
-    hash_distance,
-    label_similarity,
 )
+from features.sticker_size import sticker_size
 from pipeline_diagnostics import DiagnosticTrace
 from yolo_detector import YoloDetection
 
@@ -64,13 +65,6 @@ def code_observation(text="PKG-12345", label=True, angle=6.0, margin=10, decoded
             else BarcodeObservation("1d", box))
 
 
-def rotated_180(observation, image_shape):
-    x, y, width, height = observation.box_px
-    box = (image_shape[1] - x - width, image_shape[0] - y - height, width, height)
-    direction = None if observation.direction is None else tuple(-v for v in observation.direction)
-    return BarcodeObservation(observation.kind, box, observation.text, observation.format, box, direction)
-
-
 def synthetic_scene(text="PKG-12345", label=True, angle=6.0):
     """Dark belt, grey parcel and (optionally) a white paper label with a Code128 code and text lines.
 
@@ -114,7 +108,13 @@ class SyntheticLabelTests(unittest.TestCase):
         self.assertEqual(DetectorConfig().min_surface_height_mm, 2.0)
 
     def detect(self, image, xyz, observations=(), detector=None):
-        return (detector or LabelDetector()).detect(image, list(observations), xyz=xyz, plane=BELT_PLANE)
+        detector = detector or LabelDetector()
+        focal = (BELT_Z_MM - PARCEL_HEIGHT_MM) / (2 * PIXEL_PITCH_MM)
+        intrinsics = SimpleNamespace(camera_matrix=SimpleNamespace(fx=focal, fy=focal))
+        with (patch.object(detector.scanner, "scan", return_value=list(observations)),
+              patch.object(sticker_size, "estimate_intrinsics", return_value=intrinsics),
+              patch("label_features.require_frame_2d")):
+            return detector.detect_frame(Mock(), xyz=xyz, plane=BELT_PLANE, bgr=image)
 
     def test_paper_label_is_found_decoded_and_measured_in_mm(self):
         labels = self.detect(*synthetic_scene(), [code_observation()])
@@ -124,9 +124,6 @@ class SyntheticLabelTests(unittest.TestCase):
         self.assertEqual(label.texts, ["PKG-12345"])
         self.assertAlmostEqual(label.length_mm, 300 * PIXEL_PITCH_MM, delta=6)
         self.assertAlmostEqual(label.width_mm, 200 * PIXEL_PITCH_MM, delta=6)
-        self.assertAlmostEqual(label.area_mm2, 150 * 100, delta=1500)
-        self.assertAlmostEqual(BELT_PLANE.heights(label.center_xyz_mm), PARCEL_HEIGHT_MM, delta=2)
-        self.assertAlmostEqual(abs(label.orientation_deg), 6.0, delta=2)
         barcode = label.barcodes[0]
         self.assertEqual(barcode.format, "Code128")
         self.assertEqual(barcode.geometry, "refined")
@@ -135,12 +132,12 @@ class SyntheticLabelTests(unittest.TestCase):
         self.assertAlmostEqual(barcode.length_mm, bars_length_px * PIXEL_PITCH_MM, delta=0.15 * bars_length_px * PIXEL_PITCH_MM)
         self.assertEqual(barcode.to_dict()["source"], "zivid")
 
-    def test_precomputed_heights_and_finite_mask_preserve_label_geometry(self):
+    def test_precomputed_heights_preserve_label_detection(self):
         image, xyz = synthetic_scene()
         plane = BELT_PLANE
         plain = LabelDetector().detect(image, [code_observation()], xyz=xyz, plane=plane)
         shared = LabelDetector().detect(image, [code_observation()], xyz=xyz, plane=plane,
-                                        heights=plane.heights(xyz), finite=np.all(np.isfinite(xyz), axis=2))
+                                        heights=plane.heights(xyz))
         self.assertEqual([label.to_dict() for label in plain], [label.to_dict() for label in shared])
         for a, b in zip(plain, shared):
             np.testing.assert_array_equal(a.mask, b.mask)
@@ -157,8 +154,7 @@ class SyntheticLabelTests(unittest.TestCase):
 
         self.assertEqual([label.to_dict() for label in actual], [label.to_dict() for label in expected])
         stages = {event["stage"] for event in trace.events}
-        self.assertTrue({"print_suppression", "ink_mask", "barcode_seeded_edge_search",
-                         "label_3d_measurement"}.issubset(stages))
+        self.assertTrue({"print_suppression", "ink_mask", "barcode_seeded_edge_search"}.issubset(stages))
         edge = next(event for event in trace.events if event["stage"] == "barcode_seeded_edge_search")
         self.assertEqual(edge["status"], "completed")
         self.assertEqual(set(edge["details"]["edge_distances"]), {"after_v", "before_v", "after_u", "before_u"})
@@ -182,7 +178,6 @@ class SyntheticLabelTests(unittest.TestCase):
         self.assertEqual(barcode.geometry, "refined")
         self.assertAlmostEqual(abs(barcode.to_dict()["angle_deg"]) % 180, 30.0, delta=2)
         self.assertAlmostEqual(barcode.to_dict()["read_angle_deg"], 330.0, delta=0.1)  # SDK direction, kept in full
-        self.assertAlmostEqual(abs(labels[0].orientation_deg), 30.0, delta=2)
         bars_length_px = barcode_bars("PKG-12345").shape[1]
         self.assertAlmostEqual(barcode.length_mm, bars_length_px * PIXEL_PITCH_MM, delta=0.15 * bars_length_px * PIXEL_PITCH_MM)
 
@@ -240,7 +235,8 @@ class SyntheticLabelTests(unittest.TestCase):
         self.assertEqual(labels[0].barcodes, [])
         self.assertAlmostEqual(labels[0].length_mm, 120, delta=8)
         self.assertAlmostEqual(labels[0].width_mm, 80, delta=8)
-        self.assertGreater(labels[0].paper_lab[0], 200)
+        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+        np.testing.assert_allclose(labels[0].paper_lab, lab[labels[0].mask].mean(axis=0))
 
     def test_small_printed_parcel_on_the_belt_is_not_a_label(self):
         image, xyz = synthetic_scene(label=False)
@@ -356,7 +352,6 @@ class YoloModeTests(unittest.TestCase):
         self.assertEqual([(label.boundary, label.texts) for label in labels],
                          [("yolo", ["PKG-12345"]), ("yolo", []), ("barcode_only", ["OUTSIDE"])])
         self.assertEqual(labels[0].to_dict()["yolo_confidence"], 0.95)
-        self.assertAlmostEqual(BELT_PLANE.heights(labels[0].center_xyz_mm), PARCEL_HEIGHT_MM, delta=2)
 
     def test_default_mode_records_carry_no_yolo_fields(self):
         image, xyz = synthetic_scene()
@@ -366,30 +361,6 @@ class YoloModeTests(unittest.TestCase):
         self.assertNotIn("yolo_confidence", record)
         self.assertEqual(labels[0].barcodes[0].to_dict()["source"], "zivid")
         self.assertNotIn("guided_status", labels[0].barcodes[0].to_dict())
-
-
-class SimilarityTests(unittest.TestCase):
-    def test_label_hash_matches_the_same_label_seen_upside_down(self):
-        image, _ = synthetic_scene()
-        upright = LabelDetector().detect(image, [code_observation()])[0]
-        upside_down = LabelDetector().detect(cv2.rotate(image, cv2.ROTATE_180),
-                                             [rotated_180(code_observation(), image.shape)])[0]
-        other = LabelDetector().detect(synthetic_scene(text="ZX-1")[0], [code_observation(text="ZX-1")])[0]
-        self.assertLessEqual(hash_distance(upright, upside_down), 6)
-        self.assertLessEqual(hash_distance(upside_down, upright), 6)
-        self.assertGreater(hash_distance(upright, other), hash_distance(upright, upside_down))
-
-    def test_decoded_values_decide_similarity_and_size_is_used_otherwise(self):
-        image, xyz = synthetic_scene()
-        label = LabelDetector().detect(image, [code_observation()], xyz=xyz, plane=BELT_PLANE)[0]
-        other_image, other_xyz = synthetic_scene(text="PKG-99999")
-        other = LabelDetector().detect(other_image, [code_observation(text="PKG-99999")], xyz=other_xyz, plane=BELT_PLANE)[0]
-        self.assertEqual(label_similarity(label, label), 1.0)
-        self.assertEqual(label_similarity(label, other), 0.0)
-        other.barcodes = []
-        self.assertGreater(label_similarity(label, other), 0.5)
-        other.length_mm += 60
-        self.assertLess(label_similarity(label, other), label_similarity(label, label) - 0.3)
 
 
 class ConveyorPlaneTests(unittest.TestCase):
@@ -434,7 +405,7 @@ class LicensedCaptureTests(unittest.TestCase):
                     codes = [barcode for label in labels for barcode in label.barcodes if barcode.decoded]
                     self.assertEqual(sorted({code.text for code in codes}), expected)
                     self.assertTrue(all(record["source"] == "zivid" for record in detector.candidates))
-                    self.assertTrue(all(label.length_mm is not None for label in labels if label.barcodes))
+                    self.assertTrue(all((code.length_mm is None) == (code.height_mm is None) for code in codes))
         finally:
             detector.release()
             app.release()

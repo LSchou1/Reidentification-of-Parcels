@@ -154,45 +154,51 @@ class BarcodeScanner:
                     from error
         return self._detector
 
-    def scan(self, frame, regions=None):
+    def scan(self, frame, regions=None, *, map_box=None):
         """Detect and decode linear and matrix codes; returns a list of ``BarcodeObservation``.
 
         ``regions`` (list of (4, 2) image-pixel polygons, e.g. padded YOLO barcode boxes) restricts the result:
         the SDK still searches the whole frame (it cannot scan an image crop), but only linear candidates
         centred inside a region are decoded and only matrix codes centred inside one are kept. The number
         of SDK results left out is stored in ``skipped_outside_regions``.
+        map_box can convert native SDK boxes to the analysis image before the region check.
         """
         frame_2d = require_frame_2d(frame)
         detector = self._get_detector()
         self.skipped_outside_regions = 0
+
+        def analysis_box(sdk_box):
+            box = _box(sdk_box)
+            return box if map_box is None else map_box(box)
+
+        def in_analysis(results):
+            for result in results:
+                box = analysis_box(result.bounding_box())
+                if box is None or (regions is not None and not _in_regions(box, regions)):
+                    self.skipped_outside_regions += 1
+                else:
+                    yield result, box
         try:
-            candidates = detector.detect_linear_codes(frame_2d)
-            if regions is not None:
-                kept = [c for c in candidates if _in_regions(_box(c.bounding_box()), regions)]
-                self.skipped_outside_regions += len(candidates) - len(kept)
-                candidates = kept
-            decodings = detector.decode_linear_codes(candidates, self.linear_formats) if candidates else []
-            matrix_results = detector.read_matrix_codes(frame_2d, self.matrix_formats)
+            candidates = list(in_analysis(detector.detect_linear_codes(frame_2d)))
+            decodings = (detector.decode_linear_codes([result for result, _ in candidates], self.linear_formats)
+                         if candidates else [])
+            matrix_results = list(in_analysis(detector.read_matrix_codes(frame_2d, self.matrix_formats)))
         except RuntimeError as error:
             raise BarcodeScannerError(f"Zivid barcode detection failed: {error}. {LICENSE_HINT}") from error
-        if regions is not None:
-            kept = [r for r in matrix_results if _in_regions(_box(r.bounding_box()), regions)]
-            self.skipped_outside_regions += len(matrix_results) - len(kept)
-            matrix_results = kept
         if len(decodings) != len(candidates):
             raise BarcodeScannerError(f"The Zivid SDK returned {len(decodings)} decoding results for "
                                       f"{len(candidates)} linear candidates.")
 
         observations = []
-        for candidate, decoding in zip(candidates, decodings):
+        for (_, box), decoding in zip(candidates, decodings):
             if decoding is None:
-                observations.append(BarcodeObservation("1d", _box(candidate.bounding_box())))
+                observations.append(BarcodeObservation("1d", box))
             else:
-                observations.append(BarcodeObservation("1d", _box(candidate.bounding_box()), decoding.code(),
+                observations.append(BarcodeObservation("1d", box, decoding.code(),
                                                        _format_name(decoding.code_format()),
-                                                       _box(decoding.bounding_box()), _direction(decoding)))
-        for result in matrix_results:
-            observations.append(BarcodeObservation("2d", _box(result.bounding_box()), result.code(),
+                                                       analysis_box(decoding.bounding_box()), _direction(decoding)))
+        for result, box in matrix_results:
+            observations.append(BarcodeObservation("2d", box, result.code(),
                                                    _format_name(result.code_format()), direction=_direction(result)))
 
         unique = []

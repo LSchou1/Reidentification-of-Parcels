@@ -154,14 +154,15 @@ def _same_parcel_features(current, saved):
         for label_a, label_b in zip(labels_a, labels_b):
             if not _same_fields(label_a, label_b, (
                     "boundary", "texts", "corners_px", "length_mm", "width_mm", "paper_lab",
-                    "dhash", "dhash_180", "on_parcel")):
+                    "ink_ratio", "on_parcel")):
                 return False
             barcodes_a, barcodes_b = label_a.get("barcodes", []), label_b.get("barcodes", [])
             if len(barcodes_a) != len(barcodes_b):
                 return False
             for barcode_a, barcode_b in zip(barcodes_a, barcodes_b):
                 if not _same_fields(barcode_a, barcode_b, (
-                        "text", "format", "kind", "geometry", "sdk_box_px", "corners_px", "guided_status")):
+                        "text", "format", "kind", "geometry", "sdk_box_px", "corners_px", "guided_status",
+                        "length_mm", "height_mm", "on_parcel")):
                     return False
     return True
 
@@ -208,7 +209,7 @@ def inspect(args):
         raise FileNotFoundError(f"Input ZDF not found: {args.input}")
     if not args.empty_conveyor.is_file():
         raise FileNotFoundError(f"Empty-belt capture not found: {args.empty_conveyor}")
-    if args.speed and not args.conveyor_transform.is_file():
+    if args.conveyor_transform is not None and not args.conveyor_transform.is_file():
         raise FileNotFoundError(f"Conveyor transform not found: {args.conveyor_transform}")
     if args.features is not None and not args.features.is_file():
         raise FileNotFoundError(f"Features file not found: {args.features}")
@@ -223,7 +224,7 @@ def inspect(args):
         with zivid.Application():
             analyzer = make_analyzer(
                 args.empty_conveyor,
-                (args.speed, args.conveyor_transform) if args.speed else None,
+                (args.speed, args.conveyor_transform) if args.conveyor_transform is not None else None,
                 args.detectors,
                 diagnostics=trace,
             )

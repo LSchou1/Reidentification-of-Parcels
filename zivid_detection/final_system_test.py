@@ -105,6 +105,8 @@ def join_recordings(groups):
 
 
 def replay(records, temporal=None, config: CompareConfig | None = None):
+    if temporal is None:
+        config = replace(config or CompareConfig(), timestamp_gate=False)
     catalog = ParcelCatalog(config, temporal=temporal)
     decisions = []
     matching_times = []
@@ -231,7 +233,7 @@ def run(args):
         records = []
         with zivid.Application():
             analyzer = make_analyzer(empty, (dataset.speed_mm_s, dataset.conveyor_transform)
-                                     if dataset.speed_mm_s else None, options)
+                                     if dataset.conveyor_transform is not None else None, options)
             analyzer.timings = measured
             try:
                 for path in paths:

@@ -17,8 +17,8 @@ from parcel_catalog import (CompareConfig, ParcelCatalog, clean_output_dir, comp
                             run_datasets)
 
 
-def label(along, across, angle=0.0, size=(100.0, 70.0), lab=(240.0, 128.0, 128.0), texts=(), dhash="0f0f0f0f0f0f0f0f"):
-    return {"length_mm": size[0], "width_mm": size[1], "paper_lab": list(lab), "dhash": dhash, "dhash_180": dhash,
+def label(along, across, angle=0.0, size=(100.0, 70.0), lab=(240.0, 128.0, 128.0), texts=()):
+    return {"length_mm": size[0], "width_mm": size[1], "paper_lab": list(lab),
             "texts": list(texts), "barcodes": [{"text": t} for t in texts],
             "on_parcel": {"center_uv": [0.5 + along / 400, 0.5 + across / 250], "angle_deg": angle}}
 
@@ -48,39 +48,40 @@ class CompareTest(unittest.TestCase):
         moved_score = compare_observations(a, moved)[1]["features"]["labels"]
         self.assertLess(moved_score, matched_score)
 
-    def test_tracking_numbers_decide_but_short_sort_codes_do_not(self):
-        a = parcel([label(0, 0, texts=["12345678901234567890"])])
-        other_size = parcel([label(0, 0, texts=["12345678901234567890"])], length=250, width=200)
-        self.assertEqual(compare_observations(a, other_size)[0], 1.0)
-        self.assertEqual(compare_observations(a, other_size)[1]["stage"], "barcode")
-        # different tracking numbers do not decide: the physical features do
-        same_body = parcel([label(0, 0, texts=["12345678901234567891"])])
-        confidence, details = compare_observations(a, same_body)
-        self.assertEqual(details["stage"], "features")
-        self.assertGreaterEqual(confidence, details["physical"])
-        self.assertGreater(confidence, 0.95)
-        self.assertLess(compare_observations(a, parcel([label(0, 0, texts=["12345678901234567891"])],
-                                                       length=250, width=200))[0], 0.7)
-        strict = CompareConfig(conflicting_barcode_factor=0.1)
-        self.assertLess(compare_observations(a, same_body, strict)[0], 0.15)
-        small = parcel([label(0, 0, texts=["BG1"])], length=310, width=220, height=23)
-        big = parcel([label(0, 0, texts=["BG1"])], length=455, width=364, height=78)
-        self.assertLess(compare_observations(small, big)[0], 0.8)
+    def test_timestamp_precedes_decoded_barcode(self):
+        a = dict(parcel([]), timestamp="2026-01-01T12:00:00", barcodes=["PKG"])
+        b = dict(a, timestamp="2026-01-01T12:00:09")
+        self.assertEqual(compare_observations(a, b)[1]["stage"], "timestamp")
+        self.assertEqual(compare_observations(a, b)[0], 0.0)
+        for timestamp in ("2026-01-01T12:00:08", "2026-01-01T12:01:40"):
+            b["timestamp"] = timestamp
+            self.assertEqual(compare_observations(a, b)[0], 1.0)
+
+    def test_two_decoded_barcodes_decide_match_or_rejection(self):
+        a = parcel([label(0, 0, texts=["PKG-A"])])
+        same = parcel([label(0, 0, texts=["PKG-A"])], length=250)
+        different = parcel([label(0, 0, texts=["PKG-B"])])
+        missing = parcel([])
+        self.assertEqual(compare_observations(a, same)[0], 1.0)
+        self.assertEqual(compare_observations(a, different)[0], 0.0)
+        for b in (same, different):
+            self.assertEqual(compare_observations(a, b)[1]["stage"], "barcode")
+        self.assertEqual(compare_observations(a, missing)[1]["stage"], "features")
 
     def test_upright_parcel_matches_it_lying_down_and_hidden_labels_do_not_count(self):
         lying = parcel([label(80, 40), label(-100, 0)], length=400, width=250, height=60)
         upright = parcel([], length=250, width=60, height=400)  # stood on its end, labels out of sight
         confidence, details = compare_observations(lying, upright)
         self.assertGreater(confidence, 0.95)
-        self.assertEqual((details["stage"], details["same_face_up"]), ("features", False))
+        self.assertEqual(details["stage"], "features")
         self.assertNotIn("labels", details["features"])
         self.assertLess(compare_observations(lying, parcel([], length=400, width=250, height=150))[0], 0.5)
 
     def test_labels_raise_but_never_lower_the_physical_score(self):
         a = parcel([label(80, 40)], length=400, width=250, height=60)
-        same_label = parcel([label(80, 40)], length=420, width=240, height=70)
-        other_label = parcel([label(-60, 90, 45, (40, 30), (200, 120, 190), dhash="f0f0f0f0f0f0f0f0")],
-                             length=420, width=240, height=70)
+        same_label = parcel([label(80, 40)], length=403, width=248, height=60)
+        other_label = parcel([label(-60, 90, 45, (40, 30), (200, 120, 190))],
+                             length=403, width=248, height=60)
         boosted, details = compare_observations(a, same_label)
         unboosted, other = compare_observations(a, other_label)
         self.assertGreater(boosted, details["physical"])
@@ -91,13 +92,14 @@ class CompareTest(unittest.TestCase):
         dark_grey = parcel([label(0, 0)], lab=(69, 127, 125))  # L* 27, delta-E 13.7
         confidence, details = compare_observations(black, dark_grey)
         self.assertLess(confidence, 0.5)
-        self.assertIn("different colour", details["rule"])
+        self.assertEqual(details["rule"], "universal confidence below threshold")
+        self.assertIsNone(details["identity"])
         self.assertGreater(compare_observations(black, parcel([label(0, 0)], lab=(30, 128, 128)))[0], 0.95)
 
     def test_breakdown_steps_add_up_to_the_confidence(self):
         a = parcel([label(80, 40)])
-        cases = [parcel([label(-80, -40)], length=420, height=70),  # physical losses + label boost
-                 parcel([label(0, 0)], lab=(60, 128, 128)),  # colour veto
+        cases = [parcel([label(-80, -40)], length=403),  # universal losses + sticker boost
+                 parcel([label(0, 0)], lab=(60, 128, 128)),  # universal rejection
                  parcel([], length=300, width=200, height=30)]  # no labels on one side
         for b in cases:
             confidence, details = compare_observations(a, b)
@@ -131,12 +133,12 @@ class CompareTest(unittest.TestCase):
         b["on_parcel"] = {"offset_along_mm": 30, "offset_across_mm": 20, "angle_deg": 13}
         _, parts = label_similarity(a, b)
         self.assertNotIn("position", parts)
-        self.assertGreater(parts["angle"], 0.5)
+        self.assertLess(parts["angle"], 0.01)
 
     def test_report_normalized_position_and_angle_tolerances(self):
         self.assertEqual(CompareConfig().label_position_tolerance, 0.0972)
-        a = label(0, 0, angle=0)
-        b = label(0, 0, angle=13)
+        a = label(0, 0, angle=39)
+        b = label(0, 0, angle=41)
         a["on_parcel"]["center_uv"] = [0.30, 0.70]
         b["on_parcel"]["center_uv"] = [0.36, 0.62]
         _, parts = label_similarity(a, b)
@@ -144,20 +146,26 @@ class CompareTest(unittest.TestCase):
         self.assertAlmostEqual(parts["position"], np.exp(-0.5 * (distance / 0.0972) ** 2))
         self.assertAlmostEqual(parts["angle"], np.exp(-0.5))
 
-    def test_label_area_and_barcode_size_change_the_label_similarity(self):
-        def coded(size, area=7000.0):
-            item = label(0, 0)
-            item.update(area_mm2=area, barcodes=[{"text": None, "length_mm": size[0], "height_mm": size[1]}])
-            return item
+    def test_label_ink_and_barcode_geometry_are_scored_in_their_own_pairs(self):
+        first = label(0, 0)
+        first.update(ink_ratio=0.1, area_mm2=7000, barcodes=[
+            {"text": None, "length_mm": 60, "height_mm": 20, "on_parcel": first["on_parcel"]}])
+        other = copy.deepcopy(first)
+        other.update(ink_ratio=0.2, area_mm2=3000)
+        other["barcodes"][0].update(length_mm=20, height_mm=60)
+        _, details = compare_observations(parcel([first]), parcel([other]))
+        self.assertAlmostEqual(details["features"]["barcodes"], 1.0)
+        self.assertLess(details["features"]["labels"], 0.01)
+        self.assertNotIn("area", label_similarity(first, other)[1])
+        self.assertEqual(len(details["label_pairs"]), 1)
+        self.assertEqual(len(details["barcode_pairs"]), 1)
 
-        same, parts = label_similarity(coded((60, 20)), coded((20.5, 60)))  # barcode measured turned
-        self.assertGreater(parts["barcode_size"], 0.95)
-        self.assertGreater(parts["area"], 0.95)
-        other, parts = label_similarity(coded((60, 20)), coded((80, 40), area=10000.0))
-        self.assertLess(parts["barcode_size"], 0.1)
-        self.assertLess(parts["area"], 0.2)
-        self.assertLess(other, same)
-        self.assertNotIn("barcode_size", label_similarity(label(0, 0), coded((60, 20)))[1])
+    def test_archived_squareness_does_not_change_the_score(self):
+        a = dict(parcel([]), squareness=0.2)
+        b = dict(parcel([]), squareness=0.9)
+        confidence, details = compare_observations(a, b)
+        self.assertEqual(confidence, 1.0)
+        self.assertNotIn("squareness", details["features"])
 
 
 class CommandHelpTest(unittest.TestCase):
