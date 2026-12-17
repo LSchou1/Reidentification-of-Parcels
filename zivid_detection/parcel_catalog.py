@@ -86,7 +86,7 @@ class CompareConfig:
     })
     dimension_tolerance_fraction: float = 0.05
     volume_tolerance: float = 0.05
-    color_tolerance: float = 5.0
+    color_tolerance: float = 10.0  # CIE76 distance in CIELAB giving a color similarity of about 0.61.
     label_weights: dict = field(default_factory=lambda: {
         "dimension1": 1.0,
         "dimension2": 1.0,
@@ -97,7 +97,7 @@ class CompareConfig:
     label_size_tolerance: float = 0.1 # percentage
     label_position_tolerance: float = 0.0972 # normalized
     label_angle_tolerance_deg: float = 9.48
-    label_color_tolerance: float = 5.0
+    label_color_tolerance: float = 10.0  # CIE76 distance in CIELAB giving a color similarity of about 0.61.
 
 
 def _gauss(difference, tolerance):

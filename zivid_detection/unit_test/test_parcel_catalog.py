@@ -159,13 +159,15 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(label_similarity(first, other)[0], 1.0)
         other["paper_lab"] = [180.0, 128.0, 128.0]
         other["barcodes"][0].update(length_mm=20, height_mm=60)
-        _, details = compare_observations(parcel([first]), parcel([other]))
+        cfg = CompareConfig()
+        _, details = compare_observations(parcel([first]), parcel([other]), config=cfg)
         self.assertAlmostEqual(details["features"]["barcodes"], 1.0)
-        self.assertLess(details["features"]["labels"], 0.01)
-        score, parts = label_similarity(first, other)
+        color_distance = (first["paper_lab"][0] - other["paper_lab"][0]) * 100.0 / 255.0
+        expected = np.exp(-0.5 * (color_distance / cfg.label_color_tolerance) ** 2)
+        self.assertAlmostEqual(details["features"]["labels"], round(expected, 3))
+        score, parts = label_similarity(first, other, config=cfg)
         self.assertNotIn("area", parts)
         self.assertNotIn("ink_ratio", parts)
-        cfg = CompareConfig()
         cfg.label_weights["color"] = 2.0
         self.assertAlmostEqual(label_similarity(first, other, config=cfg)[0], score ** 2)
         self.assertEqual(len(details["label_pairs"]), 1)
