@@ -72,12 +72,33 @@ class ParcelFeatureTests(unittest.TestCase):
         self.assertEqual(sorted(round(p.center_px[0]) for p in parcels), [50, 350])
         self.assertEqual(sorted(sorted(p.sides) for p in partial), [["bottom", "left"], ["top"]])
 
-    def test_frame_uses_report_measurements_and_yolo_boxes(self):
+    def test_visible_vertical_side_does_not_enlarge_top_view(self):
+        for cell in (1.0, 2.0, 4.0):
+            for side_pixels in (0, 30):
+                with self.subTest(cell=cell, side_pixels=side_pixels):
+                    xyz, plane = scene([(60, 70, 80, 120, 160.0)])
+                    # Extra image columns sample the vertical face at the same belt X.
+                    if side_pixels:
+                        side = xyz[60:140, 190:190 + side_pixels]
+                        side[..., 0] = 189
+                        side[..., 2] = np.linspace(845, 995, side_pixels)
+                    parcel, = extract_parcels(xyz, plane, ParcelConfig(top_view_mm=cell))
+                    self.assertEqual(cv2.boundingRect(parcel.contour)[2], 120 + side_pixels)
+                    self.assertEqual(parcel.to_dict()["dimensions_mm"], [160.0, 120.0, 80.0])
+                    self.assertEqual(parcel.volume_cm3, 1536.0)
+
+    def test_volume_uses_filled_footprint_and_excludes_missing_corner(self):
+        xyz, plane = scene([(60, 70, 80, 120, 50.0)])
+        xyz[60:100, 70:110, 2] = 1000.0
+        xyz[110:120, 140:150] = np.nan
+        parcel, = extract_parcels(xyz, plane)
+        self.assertEqual(parcel.area_mm2, 120 * 80 - 40 * 40)
+        self.assertEqual(parcel.volume_cm3, 400.0)
+
+    def test_frame_uses_top_view_geometry_and_yolo_boxes(self):
         from datetime import datetime
         from label_features import LabelDetector
-        from features.bounding_cube import parcel_bounding_cube
         from features.sticker_size import sticker_size
-        from features.volume import parcel_volume
         from yolo_detector import YoloDetection
 
         xyz, plane = scene([(60, 65, 110, 150, 40.0)])
@@ -98,19 +119,16 @@ class ParcelFeatureTests(unittest.TestCase):
             YoloDetection("parcel", parcel_box, 0.9), YoloDetection("label", label_box, 0.9),
             YoloDetection("barcode", barcode_box, 0.9)]
         intrinsics = SimpleNamespace(camera_matrix=SimpleNamespace(fx=1000, fy=1000))
-        with patch.object(parcel_bounding_cube, "estimate_intrinsics", return_value=intrinsics), \
-                patch.object(parcel_volume, "estimate_intrinsics", return_value=intrinsics), \
-                patch.object(sticker_size, "estimate_intrinsics", return_value=intrinsics), \
+        with patch.object(sticker_size, "estimate_intrinsics", return_value=intrinsics), \
                 patch("label_features.require_frame_2d"), patch("parcel_pipeline.frame_bgr", return_value=bgr), \
                 patch.object(analyzer, "_cloud_bgr", return_value=(bgr, None, None)):
             observation = analyzer.analyze(frame).parcels[0]
 
         record = observation.to_dict()
-        expected_volume = cv2.contourArea(observation.parcel.contour) * 0.96 ** 2 * 40 / 1000
+        expected_volume = 150 * 110 * 40 / 1000
         self.assertAlmostEqual(record["volume_cm3"], expected_volume, delta=0.05)
         self.assertEqual(observation.parcel.max_height_mm, 120.0)
-        self.assertAlmostEqual(record["dimensions_mm"][0], 149 * 0.96, delta=0.1)
-        self.assertEqual(record["dimensions_mm"][1], 120.0)
+        self.assertEqual(record["dimensions_mm"], [150.0, 120.0, 110.0])
         self.assertEqual(set(record), {
             "timestamp", "barcodes", "dimensions_mm",
             "volume_cm3", "color_lab", "image_bbox_px", "labels",
@@ -136,9 +154,7 @@ class ParcelFeatureTests(unittest.TestCase):
         from datetime import datetime
         from barcode_scanner import BarcodeScanner
         from features import Pre_Processing
-        from features.bounding_cube import parcel_bounding_cube
         from features.sticker_size import sticker_size
-        from features.volume import parcel_volume
         from label_features import LabelDetector
         from yolo_detector import YoloDetection
 
@@ -179,8 +195,6 @@ class ParcelFeatureTests(unittest.TestCase):
         intrinsics = SimpleNamespace(camera_matrix=SimpleNamespace(fx=1000, fy=1000, cx=120, cy=90),
                                      distortion=SimpleNamespace(k1=0, k2=0, k3=0, p1=0, p2=0))
         with (patch.object(Pre_Processing, "estimate_intrinsics", return_value=intrinsics),
-              patch.object(parcel_bounding_cube, "estimate_intrinsics", return_value=intrinsics),
-              patch.object(parcel_volume, "estimate_intrinsics", return_value=intrinsics),
               patch.object(sticker_size, "estimate_intrinsics", return_value=intrinsics),
               patch.object(scanner, "_get_detector", return_value=sdk),
               patch("barcode_scanner.require_frame_2d"),

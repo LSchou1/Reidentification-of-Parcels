@@ -9,18 +9,6 @@ from features.label_orientation import relative_angle
 from features.label_placement.placement import position_on_parcel
 
 
-def measure_parcel_geometry(parcel, heights, frame, belt_distance):
-    from features.bounding_cube.parcel_bounding_cube import getBoundingCube
-    from features.volume.parcel_volume import getVolume
-
-    args = parcel.contour, heights, frame, belt_distance
-    dimensions = getBoundingCube(*args)
-    parcel.max_height_mm = float(heights[parcel.mask & np.isfinite(heights)].max())
-    dimensions.remove(parcel.max_height_mm)
-    parcel.length_mm, parcel.width_mm = dimensions
-    parcel.volume_cm3 = float(getVolume(*args))
-
-
 def measure_parcel_color(parcel, cloud_bgr, sticker_corners):
     from features.avg_color_parcel.parcel_color import getParcelColor
 

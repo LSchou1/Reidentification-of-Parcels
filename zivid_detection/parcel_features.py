@@ -7,9 +7,6 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
-import _feature_path
-from report_features import measure_parcel_geometry
-
 
 @dataclass
 class ParcelConfig:
@@ -322,8 +319,9 @@ def _top_view(points_plane, cell_mm, close_px=3):
 
 
 def measure_parcel(parcel: Parcel, xyz, heights, plane, config: ParcelConfig,
-                   diagnostics=None, parcel_index=None, frame=None, *, track_positions=False):
-    inside = parcel.mask & np.isfinite(heights) & (heights > config.min_height_mm)
+                   diagnostics=None, parcel_index=None, *, track_positions=False):
+    valid = parcel.mask & np.isfinite(heights)
+    inside = valid & (heights > config.min_height_mm)
     if inside.sum() < 10:
         if diagnostics is not None and diagnostics.wants("parcels"):
             diagnostics.record("parcels", "measurement", status="fallback",
@@ -337,17 +335,21 @@ def measure_parcel(parcel: Parcel, xyz, heights, plane, config: ParcelConfig,
     footprint = np.zeros_like(hit)
     cv2.drawContours(footprint, [outline], -1, 1, -1)
     parcel.area_mm2 = float(footprint.sum() * cell * cell)
+    center, sides, _ = cv2.minAreaRect(outline)
     if track_positions:
-        center, _, _ = cv2.minAreaRect(outline)
         parcel.center_plane_mm = (origin + (np.asarray(center) + 0.5) * cell).tolist()
-    if frame is not None and parcel.area_mm2 >= config.min_area_mm2:
-        belt_distance = abs(float(plane.normal @ plane.centroid))
-        measure_parcel_geometry(parcel, heights, frame, belt_distance)
+    if parcel.area_mm2 >= config.min_area_mm2:
+        # OpenCV measures between cell centres. Include half a cell at each end.
+        parcel.length_mm = (max(sides) + 1) * cell
+        parcel.width_mm = (min(sides) + 1) * cell
+        samples = heights[valid]
+        parcel.max_height_mm = float(samples.max())
+        parcel.volume_cm3 = parcel.area_mm2 * float(np.median(samples)) / 1000.0
     if diagnostics is not None and diagnostics.wants("parcels"):
         footprint_image = cv2.cvtColor(footprint.astype(np.uint8) * 255, cv2.COLOR_GRAY2BGR)
         cv2.drawContours(footprint_image, [outline], -1, (0, 255, 0), 1)
         diagnostics.record("parcels", "measurement_footprint", image=footprint_image,
-                           explanation="Top-view footprint used for the minimum-area filter.",
+                           explanation="Top-view footprint used for area filtering, dimensions and volume.",
                            candidate=parcel_index, cell_mm=cell, origin_plane_mm=origin,
                            length_mm=parcel.length_mm, width_mm=parcel.width_mm,
                            max_height_mm=parcel.max_height_mm, volume_cm3=parcel.volume_cm3)
@@ -384,7 +386,7 @@ class PartialParcel:
 def extract_parcels(xyz, plane, config: ParcelConfig | None = None, ignore_mask=None, *,
                     heights=None, partial=None, regions=None, diagnostics=None,
                     region_dilation_px=(0, 0), frame=None, track_positions=False):
-    """Find parcels, with report geometry when a Zivid frame supplies camera intrinsics.
+    """Measure whole parcels in conveyor coordinates. The optional frame is kept for compatibility.
     Pass a list as ``partial`` to receive the parcels cut off by the field-of-view edge (``PartialParcel``).
     With ``regions`` (point-cloud bool masks, e.g. YOLO parcel boxes) parcels are segmented per region
     (``get_region_contours``) and then measured in 3D as usual.
@@ -404,7 +406,7 @@ def extract_parcels(xyz, plane, config: ParcelConfig | None = None, ignore_mask=
         parcel = Parcel(contour, mask.astype(bool))
         if regions is not None:
             parcel.region_index = region_indices[index]
-        measure_parcel(parcel, xyz, heights, plane, config, diagnostics, index, frame,
+        measure_parcel(parcel, xyz, heights, plane, config, diagnostics, index,
                        track_positions=track_positions)
         if parcel.area_mm2 is not None and parcel.area_mm2 >= config.min_area_mm2:
             parcels.append(parcel)

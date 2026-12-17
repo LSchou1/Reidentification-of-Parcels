@@ -342,7 +342,7 @@ class FrameAnalyzer:
             parcels = extract_parcels(xyz, plane, config=self.parcel_config, ignore_mask=ignore_mask,
                                      heights=heights, partial=partial_parcels,
                                      regions=regions, diagnostics=self.diagnostics,
-                                     region_dilation_px=region_dilation_px, frame=frame, track_positions=track_positions)
+                                     region_dilation_px=region_dilation_px, track_positions=track_positions)
 
         yolo_barcodes = () if options.barcode == "api" else select(
             detections, "barcode", yolo_cfg.guided_confidence if options.barcode in ("yolo-guided", "hybrid")

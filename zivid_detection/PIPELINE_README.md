@@ -241,12 +241,18 @@ points in the belt plane.
 
 ### 3.3 Measuring a whole parcel
 
-The original functions in [features](../features) receive the parcel outline, the belt-relative
-height map and the frame intrinsics. Bounding cube uses the smallest rectangle around the outline, scaled to mm
-at the mean parcel height, and the maximum finite height. Volume uses the contour area scaled at the median
-height, multiplied by that median height.
+Project the parcel points above the height threshold onto the conveyor plane. Each occupied grid cell
+represents a square of side `top_view_mm` (default 2 mm). Close small gaps with a 3 × 3 kernel and fill the
+largest external contour. The filled cell count times the cell area gives the footprint in mm².
 
-The top-view footprint is used for the minimum-area filter and to locate the parcel in the conveyor plane.
+Fit a minimum-area rectangle around the footprint. Its sides span cell centres, so add one cell to each
+span before converting to mm. Tracking uses the same rectangle centre. The maximum finite height in the
+original parcel mask gives the third dimension. Volume in cm³ is the footprint area times the median
+finite height in that mask, divided by 1000. Sticker measurements still use the camera intrinsics.
+
+To compare with the original camera-based measurements, reprocess the same ZDF frames on both versions.
+Replaying saved feature records reuses their original dimensions and volumes.
+
 Parcels smaller than 5,000 mm² are dropped. Whole parcels are sorted top to bottom, then left to right.
 
 ---

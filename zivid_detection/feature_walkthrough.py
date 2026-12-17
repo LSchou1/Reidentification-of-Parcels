@@ -29,17 +29,17 @@ def _steps(parcel: ParcelConfig, compare: CompareConfig, detectors=None):
             "partial parcels (entering/leaving): recorded, never catalogued.",
         ], "Defines the mask used for parcel measurements."),
         ("Bounding cube", ["dimensions_mm"],
-         "features/bounding_cube/parcel_bounding_cube.py", [
-            "Fit the smallest rotated rectangle around the parcel outline in cloud pixels.",
-            "Convert its sides to mm with camera intrinsics and mean surface height.",
+         "parcel_features.measure_parcel", [
+            "Fit the smallest rotated rectangle around the footprint in the conveyor plane.",
+            f"Include the outer half cells and convert each side using the {parcel.top_view_mm} mm grid.",
             "Take the maximum finite height inside the outline. The three dimensions are compared in descending order.",
         ], f"Relative deviation per dimension, tolerance {compare.dimension_tolerance_fraction:.0%}."),
         ("Minimum-area filter (internal)", [], "parcel_features._top_view", [
             f"Project the valid points onto the conveyor plane on a {parcel.top_view_mm} mm grid.",
             f"Use the filled footprint to reject parcels below {parcel.min_area_mm2:.0f} mm².",
         ], "Candidate filtering."),
-        ("Volume", ["volume_cm3"], "features/volume/parcel_volume.py", [
-            "Multiply outline area in pixels by the pixel area at median height and by that median height.",
+        ("Volume", ["volume_cm3"], "parcel_features.measure_parcel", [
+            "Multiply the filled top-view area by the median finite height in the original mask and convert to cm³.",
         ], f"Relative deviation with tolerance {compare.volume_tolerance:.0%}."),
         ("Material colour", ["color_lab"], "features/avg_color_parcel/parcel_color.py", [
             "Mean Lab of the aligned cloud colours inside the parcel outline after removing labels and barcodes.",
