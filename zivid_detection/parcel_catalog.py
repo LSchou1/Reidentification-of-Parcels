@@ -59,7 +59,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 import sys
-from math import exp, prod, sqrt
+from math import exp, sqrt
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -134,9 +134,14 @@ def _dimension_similarities(a, b, tolerance):
 
 def _weighted_score(similarities, weights):
     """Multiply the available similarities raised to their weights (report equation 21)."""
-    active = {name: score for name, score in similarities.items() if weights[name] > 0}
-    confidence = prod(score ** weights[name] for name, score in active.items()) if active else 0.0
-    return confidence, active
+    confidence = 1.0
+    active = {}
+    for name, similarity in similarities.items():
+        weight = weights[name]
+        if weight > 0:
+            confidence *= similarity ** weight
+            active[name] = similarity
+    return confidence if active else 0.0, active
 
 
 def _size(record, width_key):
@@ -243,6 +248,18 @@ def compare_observations(a: dict, b: dict, config: CompareConfig | None = None):
         return confidence, details
 
     physical, features, color_delta_e = compare_physical(a, b, cfg)
+    identity = None
+    boost = 0.0
+    if physical < cfg.universal_threshold or not features:
+        confidence = 0.0
+        details["rule"] = "universal confidence below threshold"
+    else:
+        identity = compare_identity(a, b, cfg)
+        sticker_score = identity["score"] or 0.0
+        boost = (1.0 - physical) * sticker_score
+        confidence = physical + boost
+
+    # Record the calculation in the catalog.
     details["physical"] = round(physical, 3)
     steps = [{"step": "start", "change": 1.0}]
     remaining = 1.0
@@ -258,17 +275,10 @@ def compare_observations(a: dict, b: dict, config: CompareConfig | None = None):
     if "color" in parts:
         parts["color"]["delta_e"] = round(color_delta_e, 1)
 
-    identity = None
-    confidence = physical
-    if physical < cfg.universal_threshold or not features:
-        details["rule"] = "universal confidence below threshold"
-        confidence = 0.0
+    if identity is None:
         steps.append({"step": details["rule"], "change": -remaining})
     else:
-        identity = compare_identity(a, b, cfg)
         if identity["score"] is not None:
-            boost = (1.0 - physical) * identity["score"]
-            confidence += boost
             details.update(identity=round(identity["score"], 3), label_pairs=identity["label_pairs"],
                            barcode_pairs=identity["barcode_pairs"], turn_deg=identity["turn_deg"])
             steps.append({"step": "sticker boost", "change": boost})
