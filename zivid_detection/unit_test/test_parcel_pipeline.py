@@ -12,11 +12,15 @@ from unittest.mock import MagicMock, patch
 import cv2
 import numpy as np
 
+import _feature_path
 from capture_sequence import capture_loop, parse_arguments as capture_arguments
 from conveyor_color import corrected_cloud_bgr, project, resample_colors, sample_bilinear
+from features.label_color import measure_label_color
+from features.parcel_color import mean_lab
 from label_features import ConveyorPlane, PixelMapping
+from pipeline_diagnostics import DiagnosticTrace
 from yolo_detector import DetectorOptions
-from parcel_features import Parcel, background_mask, empty_belt_mismatch, extract_parcels, get_parcel_hue_saturation
+from parcel_features import Parcel, ParcelConfig, background_mask, empty_belt_mismatch, extract_parcels
 from parcel_pipeline import (FrameAnalysis, FrameAnalyzer, ResultWriter, StageTimings, _init_saved_worker, assign_labels, main,
                              material_color, parse_arguments, saved_frame_results)
 
@@ -79,16 +83,14 @@ class ParcelFeatureTests(unittest.TestCase):
         plain = extract_parcels(xyz, plane, image)
         shared = extract_parcels(xyz, plane, image, heights=heights, color_lab=lab)
         self.assertEqual(len(plain), 1)
-        signed = lab.astype(int)
-        paper = ((signed[..., 0] >= 204) & (np.abs(signed[..., 1] - 128) <= 12)
-                 & (np.abs(signed[..., 2] - 128) <= 12))
         for a, b in zip(plain, shared):
             self.assertEqual(a.to_dict(), b.to_dict())
             material_color(a, [], image, PixelMapping())
-            material_color(b, [], image, PixelMapping(), color_lab=lab, paper_mask=paper)
+            material_color(b, [], image, PixelMapping(), color_lab=lab)
             self.assertEqual(a.to_dict(), b.to_dict())
 
     def test_box_is_measured_in_mm_and_border_objects_are_ignored(self):
+        self.assertEqual(ParcelConfig().min_height_mm, 2.0)
         xyz, plane = scene([(100, 100, 60, 120, 50.0), (0, 0, 300, 20, 70.0)])  # box + side rail at the edge
         xyz[120:125, 150:155] = np.nan  # missing points on the box
         parcels = extract_parcels(xyz, plane)
@@ -100,8 +102,8 @@ class ParcelFeatureTests(unittest.TestCase):
         self.assertAlmostEqual(parcel.max_height_mm, 50, delta=0.5)
         self.assertAlmostEqual(parcel.volume_cm3, 360, delta=30)
         self.assertAlmostEqual(abs(parcel.orientation_deg), 0, delta=2)
-        row, column = parcel.highest_point_px
-        self.assertTrue(parcel.contains_cloud_pixel(row, column))
+        self.assertNotIn("area_mm2", parcel.to_dict())
+        self.assertNotIn("circumference_mm", parcel.to_dict())
 
     def test_parcels_cut_off_by_the_no_data_band_are_partial_not_parcels(self):
         xyz, plane = scene([(40, 315, 90, 65, 50.0), (70, 50, 80, 150, 40.0), (200, 100, 60, 100, 30.0)])
@@ -127,8 +129,12 @@ class ParcelFeatureTests(unittest.TestCase):
 
     def test_flat_objects_small_objects_and_empty_belt_background_are_not_parcels(self):
         empty_xyz, plane = scene([(150, 300, 80, 80, 30.0)])  # fixed obstacle, present on the empty belt
-        xyz, _ = scene([(50, 50, 100, 100, 4.0), (200, 60, 30, 30, 40.0)])  # too flat, too small
+        xyz, _ = scene([(50, 50, 100, 100, 1.5), (200, 60, 30, 30, 40.0)])  # too flat, too small
         self.assertEqual(extract_parcels(xyz, plane), [])
+        xyz, _ = scene([(50, 50, 100, 100, 4.0)])
+        parcels = extract_parcels(xyz, plane)
+        self.assertEqual(len(parcels), 1)
+        self.assertAlmostEqual(parcels[0].max_height_mm, 4.0)
         ignore = background_mask(empty_xyz, plane)
         xyz, _ = scene([(150, 300, 80, 80, 30.0), (50, 50, 100, 100, 40.0)])
         self.assertEqual(len(extract_parcels(xyz, plane)), 2)
@@ -190,20 +196,6 @@ class ParcelFeatureTests(unittest.TestCase):
                                        region_dilation_px=(15, 15))
         self.assertEqual(not_expanded, [])
 
-    def test_red_hue_wraps_around_and_grey_has_no_hue(self):
-        image = np.zeros((10, 20, 3), np.uint8)
-        image[:, :10] = cv2.cvtColor(np.uint8([[[2, 200, 200]]]), cv2.COLOR_HSV2BGR)  # hue 4 deg
-        image[:, 10:] = cv2.cvtColor(np.uint8([[[177, 200, 200]]]), cv2.COLOR_HSV2BGR)  # hue 354 deg
-        hue, saturation, _, colored = get_parcel_hue_saturation(image, np.ones((10, 20), bool))
-        self.assertLess(min(hue, 360 - hue), 10)
-        self.assertGreater(saturation, 150)
-        self.assertEqual(colored, 1.0)
-        grey = np.full((10, 10, 3), 128, np.uint8)
-        hue, saturation, _, colored = get_parcel_hue_saturation(grey, np.ones((10, 10), bool))
-        self.assertIsNone(hue)
-        self.assertEqual((saturation, colored), (0.0, 0.0))
-
-
 class PipelineTests(unittest.TestCase):
     def test_partial_bounding_box_is_mapped_to_image_coordinates(self):
         contour = np.array([[[1, 2]], [[5, 2]], [[5, 7]], [[1, 7]]], dtype=np.int32)
@@ -214,14 +206,33 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(analysis.to_dict()["partial_parcels"], [
             {"sides": ["top"], "image_bbox_px": [5, 7, 10, 18]}])
 
-    def test_material_color_respects_paper_thresholds(self):
+    def test_material_color_includes_white_and_grey_pixels(self):
         lab = np.array([[[204, 140, 128], [204, 141, 128], [203, 128, 128], [204, 128, 115]]], dtype=np.uint8)
         parcel = Parcel(contour=np.zeros((1, 1, 2), np.int32), mask=np.ones((1, 4), dtype=bool))
         image = np.zeros_like(lab)
         material_color(parcel, [], image, PixelMapping(), color_lab=lab)
-        self.assertEqual(parcel.color_lab, [204.0, 128.0, 128.0])
-        material_color(parcel, [], image, PixelMapping(), color_lab=lab, paper_min_l=205)
-        self.assertEqual(parcel.color_lab, [204.0, 134.0, 128.0])
+        np.testing.assert_allclose(parcel.color_lab, np.mean(lab, axis=(0, 1)))
+
+    def test_material_color_diagnostics_report_only_the_selected_strategy(self):
+        lab = np.full((2, 2, 3), (150, 128, 128), dtype=np.uint8)
+        parcel = Parcel(contour=np.zeros((1, 1, 2), np.int32), mask=np.ones((2, 2), dtype=bool))
+        trace = DiagnosticTrace(["assembly"])
+
+        material_color(parcel, [], np.zeros_like(lab), PixelMapping(), color_lab=lab, diagnostics=trace)
+
+        events = [event for event in trace.events if event["stage"] == "material_color"]
+        self.assertEqual([event["status"] for event in events], ["completed"])
+
+    def test_mean_lab_uses_all_selected_pixels(self):
+        lab = np.array([[[10, 20, 30], [100, 120, 140], [250, 128, 128]]], dtype=np.uint8)
+        mask = np.array([[True, True, False]])
+        np.testing.assert_allclose(mean_lab(np.zeros_like(lab), mask, lab), [55.0, 70.0, 85.0])
+
+    def test_label_paper_color_uses_mean_including_print(self):
+        lab = np.array([[[10, 20, 30], [100, 120, 140], [250, 128, 128]]], dtype=np.uint8)
+        label = SimpleNamespace(mask=np.array([[True, True, False]]), paper_lab=None)
+        measure_label_color(label, lab)
+        np.testing.assert_allclose(label.paper_lab, [55.0, 70.0, 85.0])
 
     def test_labels_go_to_the_overlapping_parcel_across_resolutions(self):
         xyz, plane = scene([(50, 50, 80, 80, 40.0), (50, 250, 80, 80, 40.0)])
@@ -292,8 +303,6 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(set(parcels), {("1085177903",), ("BG1",)})  # side rail is not a parcel
         dpd, amazon = parcels[("1085177903",)], parcels[("BG1",)]
         self.assertEqual(len(dpd["labels"]), 2)
-        self.assertLess(min(dpd["hue_deg"], 360 - dpd["hue_deg"]), 20)  # red DPD bag
-        self.assertIsNone(amazon["hue_deg"])  # white Amazon bag
         self.assertAlmostEqual(amazon["length_mm"], 312, delta=15)
         self.assertAlmostEqual(amazon["width_mm"], 222, delta=15)
         self.assertGreater(dpd["max_height_mm"], amazon["max_height_mm"])

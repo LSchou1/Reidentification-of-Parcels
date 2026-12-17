@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import numpy as np
 
-from parcel_catalog import ParcelCatalog, _check_dataset, find_dataset, load_datasets
+from parcel_catalog import CompareConfig, ParcelCatalog, _check_dataset, _config_from_dict, find_dataset, load_datasets
 from passage_tracking import TemporalConfig
 from yolo_detector import add_detector_arguments, detector_options
 
@@ -29,6 +29,8 @@ def parse_arguments(argv=None):
     parser.add_argument("--features", type=Path, help="Reuse features; no camera, model or ZDF analysis")
     parser.add_argument("--mode", choices=("baseline", "temporal", "both"), default="baseline")
     parser.add_argument("--calibration", type=Path, help="Measured TemporalConfig JSON; required for temporal/both")
+    parser.add_argument("--catalog-settings", type=Path, help="Read comparison settings from a catalog JSON's config")
+    parser.add_argument("--overviews", action="store_true", help="Write parcel contact sheets per mode from source PNGs")
     parser.add_argument("--speed", type=float, help="Verified belt speed in mm/s for raw analysis")
     parser.add_argument("--empty-conveyor", type=Path, help="Verified matching 3D empty-belt reference")
     parser.add_argument("--output-root", type=Path, default=ROOT.parent / "data" / "zivid" / "results" / "Final-System")
@@ -102,8 +104,8 @@ def join_recordings(groups):
     return {"+".join(run_id for run_id, _ in ordered): rows}
 
 
-def replay(records, temporal=None):
-    catalog = ParcelCatalog(temporal=temporal)
+def replay(records, temporal=None, config: CompareConfig | None = None):
+    catalog = ParcelCatalog(config, temporal=temporal)
     decisions = []
     matching_times = []
     for record in records:
@@ -164,6 +166,24 @@ def barcode_counts(records):
 
 
 def run(args):
+    compare = CompareConfig()
+    if args.catalog_settings is not None:
+        settings = json.loads(args.catalog_settings.read_text(encoding="utf-8"))
+        config = settings.get("config") if isinstance(settings, dict) else None
+        if not isinstance(config, dict):
+            raise ValueError("--catalog-settings must contain a 'config' object")
+        defaults = asdict(compare)
+        for name, value in config.items():
+            if name not in defaults:
+                raise ValueError(f"Unknown comparison setting: {name}")
+            if isinstance(defaults[name], dict):
+                if not isinstance(value, dict) or value.keys() - defaults[name].keys():
+                    raise ValueError(f"Invalid feature weights for {name}")
+                if any(type(w) not in (int, float) or not np.isfinite(w) or w < 0 for w in value.values()):
+                    raise ValueError(f"Weights for {name} must be finite and nonnegative")
+                if not any({**defaults[name], **value}.values()):
+                    raise ValueError(f"At least one weight for {name} must be positive")
+        compare = _config_from_dict(config)
     temporal = None
     if args.mode != "baseline":
         if args.calibration is None:
@@ -236,6 +256,7 @@ def run(args):
     output.mkdir(parents=True)
     summary = {"status": "diagnostics completed", "revision": revision, "worktree_dirty": dirty,
                "source": source, "mode": args.mode, "temporal": None if temporal is None else temporal.to_dict(),
+               "config": asdict(compare),
                "session": "joined recordings" if args.join_recordings else "independent recordings",
                "coverage": "limited smoke replay" if args.max_frames is not None else "all supplied records",
                "analysis_latency": distribution(analysis_times), "stage_timings": stage_timings,
@@ -253,8 +274,10 @@ def run(args):
                        "barcodes": barcode_counts(rows), "modes": {}}
         modes = ("baseline", "temporal") if args.mode == "both" else (args.mode,)
         for mode in modes:
-            catalog, decisions, metrics = replay(rows, temporal if mode == "temporal" else None)
+            catalog, decisions, metrics = replay(rows, temporal if mode == "temporal" else None, compare)
             catalog.save(folder / f"{mode}_catalog.json")
+            if args.overviews:
+                catalog.write_outputs(folder / mode, comparisons=False)
             (folder / f"{mode}_decisions.jsonl").write_text(
                 "".join(json.dumps(row) + "\n" for row in decisions), encoding="utf-8")
             run_summary["modes"][mode] = metrics

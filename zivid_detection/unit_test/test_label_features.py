@@ -110,6 +110,9 @@ def synthetic_scene(text="PKG-12345", label=True, angle=6.0):
 
 
 class SyntheticLabelTests(unittest.TestCase):
+    def test_label_surface_height_threshold_is_two_mm(self):
+        self.assertEqual(DetectorConfig().min_surface_height_mm, 2.0)
+
     def detect(self, image, xyz, observations=(), detector=None):
         return (detector or LabelDetector()).detect(image, list(observations), xyz=xyz, plane=BELT_PLANE)
 
@@ -122,8 +125,7 @@ class SyntheticLabelTests(unittest.TestCase):
         self.assertAlmostEqual(label.length_mm, 300 * PIXEL_PITCH_MM, delta=6)
         self.assertAlmostEqual(label.width_mm, 200 * PIXEL_PITCH_MM, delta=6)
         self.assertAlmostEqual(label.area_mm2, 150 * 100, delta=1500)
-        self.assertAlmostEqual(label.height_above_conveyor_mm, PARCEL_HEIGHT_MM, delta=2)
-        self.assertLess(label.tilt_deg, 2)
+        self.assertAlmostEqual(BELT_PLANE.heights(label.center_xyz_mm), PARCEL_HEIGHT_MM, delta=2)
         self.assertAlmostEqual(abs(label.orientation_deg), 6.0, delta=2)
         barcode = label.barcodes[0]
         self.assertEqual(barcode.format, "Code128")
@@ -354,7 +356,7 @@ class YoloModeTests(unittest.TestCase):
         self.assertEqual([(label.boundary, label.texts) for label in labels],
                          [("yolo", ["PKG-12345"]), ("yolo", []), ("barcode_only", ["OUTSIDE"])])
         self.assertEqual(labels[0].to_dict()["yolo_confidence"], 0.95)
-        self.assertAlmostEqual(labels[0].height_above_conveyor_mm, PARCEL_HEIGHT_MM, delta=2)
+        self.assertAlmostEqual(BELT_PLANE.heights(labels[0].center_xyz_mm), PARCEL_HEIGHT_MM, delta=2)
 
     def test_default_mode_records_carry_no_yolo_fields(self):
         image, xyz = synthetic_scene()

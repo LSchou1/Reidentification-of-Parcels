@@ -6,7 +6,7 @@ Settings files with only Color acquisitions produce 2D PNG images.
 --auto-settings uses Capture Assistant for combined 2D+3D captures.
 
 Camera helpers here are also reused by continuous_catalog.py. Analysis modules
-(highest_point.py, label_features.py) work on saved ZDF files or captured frames.
+(parcel_pipeline.py, label_features.py) work on saved ZDF files or captured frames.
 
 When run directly, four unsaved warm-up captures are taken before waiting for
 Enter. The requested --count applies only to the subsequent saved captures.

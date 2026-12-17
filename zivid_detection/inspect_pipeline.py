@@ -153,7 +153,7 @@ def _same_parcel_features(current, saved):
             return False
         for label_a, label_b in zip(labels_a, labels_b):
             if not _same_fields(label_a, label_b, (
-                    "boundary", "texts", "corners_px", "length_mm", "width_mm", "paper_lab", "ink_ratio",
+                    "boundary", "texts", "corners_px", "length_mm", "width_mm", "paper_lab",
                     "dhash", "dhash_180", "on_parcel")):
                 return False
             barcodes_a, barcodes_b = label_a.get("barcodes", []), label_b.get("barcodes", [])

@@ -272,12 +272,10 @@ The catalog's non-manifest default output is `../data/zivid/results/Results-Cata
 
 ```
 python label_features.py ..\data\zivid\raw\Test-Captures-SpeedTest-Standstill --empty-conveyor ..\data\zivid\raw\Test-Captures-EmptyConveyor-RGB --debug-dir ..\data\zivid\results\label-debug
-python highest_point.py ..\data\zivid\raw\Test-Captures-VolumeData --image-dir ..\data\zivid\results\highest-point-images
 python compare_detectors.py --input ..\data\zivid\raw\Test-Captures-SpeedTest-Standstill --empty-conveyor ..\data\zivid\raw\Test-Captures-EmptyConveyor-RGB
 ```
 
 - `label_features.py`: labels and barcodes only, with debug images.
-- `highest_point.py`: the highest point (smallest camera Z) per frame.
 - `compare_detectors.py`: Zivid API vs. YOLO on the same frames (needs section 4.1's packages). Each frame is
   analysed with the presets `api`, `yolo-guided`, `yolo-barcodes` and `yolo-all` (`--presets` to choose) after one
   untimed warm-up. Output in `../data/zivid/results/Detector-Comparison/<date_time>/` (or `--output-dir`):
@@ -371,6 +369,17 @@ exclusions and latency distributions. Each `run_NN/` contains its own
 Catalog IDs are local to each run (one `run_01` when recordings are joined).
 `Final-Features/features.jsonl` is all `run_NN/features.jsonl` files of one
 raw Live-Flow run concatenated, so later replays skip ZDF analysis.
+For visual review, add `--overviews` to write package contact sheets under
+each run's `baseline/` or `temporal/` folder. The source PNGs beside the ZDFs
+provide the parcel crops. To tune matching, copy a generated catalog JSON
+or save a small JSON such as `{"config":{"weights":{"volume":0.0}}}`
+under ignored `data/`, then pass it as `--catalog-settings FILE` with
+`--features` and the same replay options. Only `config` is read; the saved
+IDs and sightings are not reused. Partial weight maps keep the other
+defaults; the effective configuration is written to `summary.json`.
+Label position compares the Euclidean distance between parcel-relative
+`center_uv` fractions divided by √2; its default Gaussian tolerance is 0.0972
+(3 × the measured 0.0324 standard deviation).
 Temporal catalogs can be inspected as JSON, but cannot be extended through
 ordinary catalog loading: reconstruct passage state by replaying features.
 The workflow inspector accepts temporal settings when replaying one run's

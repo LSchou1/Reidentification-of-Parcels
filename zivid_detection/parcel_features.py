@@ -3,10 +3,9 @@
 Fixed version of the "simple features" draft:
   * Segmentation thresholds the height above the conveyor (in mm, float) and runs ``findContours`` directly
     on the cleaned binary mask (no Canny, so outlines are closed and filled).
-  * Area, circumference, length/width and volume are measured in millimetres in a top view of the belt
+  * Footprint area (only for the minimum-area filter), length/width and volume are measured in millimetres
+    in a top view of the belt
     (3D points projected onto the conveyor plane), so they do not depend on parcel height or position.
-  * Hue is a circular mean over saturated pixels only (red no longer averages to cyan), and is ``None``
-    for white/grey/black parcels where hue is meaningless.
   * Anything already present on the empty belt (guards, rails) is masked out. Objects cut off by the top or
     bottom field-of-view edge (parcels entering/leaving along the belt) are not parcels; they can be returned
     as ``PartialParcel``. Touching only the left/right view edge does not make a parcel partial.
@@ -22,21 +21,18 @@ import cv2
 import numpy as np
 
 import _feature_path
-from features.highest_point import measure_parcel_highest_point
 from features.parcel_area import _visible_area_mm2, get_parcel_area, measure_parcel_area
-from features.parcel_circumference import get_parcel_circumference, measure_parcel_circumference
-from features.parcel_color import median_lab
+from features.parcel_color import mean_lab
 from features.parcel_dimensions import measure_parcel_dimensions
 from features.parcel_height import measure_parcel_height
-from features.parcel_hsv import get_parcel_hue_saturation
 from features.parcel_orientation import measure_parcel_orientation
-from features.parcel_position import measure_footprint_center, measure_parcel_center
+from features.parcel_position import measure_footprint_center
 from features.parcel_volume import measure_parcel_volume
 
 
 @dataclass
 class ParcelConfig:
-    min_height_mm: float = 6.0  # teammate's binary threshold (mmPerIntensity = 1)
+    min_height_mm: float = 2.0  # lower threshold can admit belt noise
     min_area_mm2: float = 5000.0  # ~7 x 7 cm; replaces the 25000 px limit, which depended on distance
     open_px: int = 5  # removes isolated noise
     close_px: int = 9  # fills small holes/missing points on shiny bags
@@ -46,8 +42,6 @@ class ParcelConfig:
     fov_smooth_px: int = 31  # median window of the field-of-view edge, so dark spots/shadows do not dent it
     partial_sides: tuple = ("top", "bottom")  # view edges along the belt travel: cut off there = partial parcel
     background_margin_px: int = 7  # growth of the empty-belt obstacle mask (rails etc.)
-    min_saturation: int = 40  # 0-255; pixels below are "uncoloured" and do not vote for hue
-    min_value: int = 40
 
 
 @dataclass
@@ -55,24 +49,14 @@ class Parcel:
     contour: np.ndarray = field(repr=False)  # (N, 1, 2) in point-cloud pixels (x, y)
     mask: np.ndarray = field(repr=False)  # bool, point-cloud resolution
     area_px: float = 0.0
-    circumference_px: float = 0.0
     area_mm2: float | None = None
-    circumference_mm: float | None = None
     length_mm: float | None = None
     width_mm: float | None = None
     orientation_deg: float | None = None  # long axis in conveyor XY
     max_height_mm: float | None = None  # robust (99th percentile) height above the belt
-    mean_height_mm: float | None = None
     volume_cm3: float | None = None  # top-view footprint x height (assumes solid below the visible top)
-    highest_point_px: tuple | None = None  # (row, column) in the point cloud
-    highest_point_xyz_mm: list | None = None
-    center_xyz_mm: list | None = None
     center_plane_mm: list | None = None  # centre of the top-view footprint rectangle in conveyor XY
-    hue_deg: float | None = None  # 0-360, None when the parcel is not coloured
-    saturation: float | None = None  # mean over the parcel, 0-255 (teammate's definition)
-    value: float | None = None  # mean brightness, 0-255
-    colored_fraction: float | None = None
-    color_lab: list | None = None  # median CIE-LAB of the parcel (OpenCV 8-bit scale, like Label.paper_lab)
+    color_lab: list | None = None  # mean CIE-LAB of the parcel (OpenCV 8-bit scale, like Label.paper_lab)
 
     @property
     def center_px(self):
@@ -91,24 +75,13 @@ class Parcel:
         return {
             "center_px": [round(float(v), 1) for v in self.center_px],
             "area_px": r(self.area_px, 0),
-            "circumference_px": r(self.circumference_px),
-            "area_mm2": r(self.area_mm2, 0),
-            "circumference_mm": r(self.circumference_mm),
             "length_mm": r(self.length_mm),
             "width_mm": r(self.width_mm),
             "orientation_deg": r(self.orientation_deg),
             "max_height_mm": r(self.max_height_mm),
-            "mean_height_mm": r(self.mean_height_mm),
             "volume_cm3": r(self.volume_cm3, 0),
-            "highest_point_px": None if self.highest_point_px is None else list(self.highest_point_px),
-            "highest_point_xyz_mm": None if self.highest_point_xyz_mm is None else [r(v) for v in self.highest_point_xyz_mm],
-            "center_xyz_mm": None if self.center_xyz_mm is None else [r(v) for v in self.center_xyz_mm],
             "center_plane_mm": None if self.center_plane_mm is None else [r(v) for v in self.center_plane_mm],
             "bbox_px": [int(v) for v in cv2.boundingRect(self.contour)],
-            "hue_deg": r(self.hue_deg),
-            "saturation": r(self.saturation),
-            "value": r(self.value),
-            "colored_fraction": r(self.colored_fraction, 3),
             "color_lab": None if self.color_lab is None else [r(v) for v in self.color_lab],
         }
 
@@ -373,7 +346,7 @@ def _top_view(points_plane, cell_mm, close_px=3):
 
 
 def measure_parcel(parcel: Parcel, xyz, heights, plane, color_img=None, config: ParcelConfig | None = None,
-                   color_lab=None, color_hsv=None, diagnostics=None, parcel_index=None):
+                   color_lab=None, diagnostics=None, parcel_index=None):
     config = config or ParcelConfig()
     inside = parcel.mask & np.isfinite(heights) & (heights > config.min_height_mm)
     if inside.sum() < 10:
@@ -384,9 +357,6 @@ def measure_parcel(parcel: Parcel, xyz, heights, plane, color_img=None, config: 
         return
     parcel_heights = heights[inside]
     measure_parcel_height(parcel, parcel_heights)
-    measure_parcel_center(parcel, xyz, inside)
-
-    measure_parcel_highest_point(parcel, xyz, heights, inside)
 
     cell = config.top_view_mm
     hit, cell_heights, origin = _top_view(plane.to_plane_coords(xyz[inside]), cell)
@@ -395,7 +365,6 @@ def measure_parcel(parcel: Parcel, xyz, heights, plane, color_img=None, config: 
     footprint = np.zeros_like(hit)
     cv2.drawContours(footprint, [outline], -1, 1, -1)
     measure_parcel_area(parcel, footprint, cell)
-    measure_parcel_circumference(parcel, outline, cell)
     rect = cv2.minAreaRect(outline)
     measure_parcel_dimensions(parcel, rect, cell)
     measure_parcel_orientation(parcel, rect)
@@ -408,16 +377,12 @@ def measure_parcel(parcel: Parcel, xyz, heights, plane, color_img=None, config: 
                            explanation="Actual parcel footprint grid used for area, dimensions and volume.",
                            candidate=parcel_index, cell_mm=cell, origin_plane_mm=origin,
                            length_mm=parcel.length_mm, width_mm=parcel.width_mm,
-                           height_99th_mm=parcel.max_height_mm, mean_height_mm=parcel.mean_height_mm,
-                           volume_cm3=parcel.volume_cm3, highest_point_px=parcel.highest_point_px)
+                           height_99th_mm=parcel.max_height_mm, volume_cm3=parcel.volume_cm3)
 
     measure_parcel_volume(parcel, footprint, cell_heights, parcel_heights, cell)
 
     if color_img is not None:
-        parcel.hue_deg, parcel.saturation, parcel.value, parcel.colored_fraction = get_parcel_hue_saturation(
-            color_img, parcel.mask, config.min_saturation, config.min_value, color_hsv
-        )
-        lab = median_lab(color_img, parcel.mask, color_lab)
+        lab = mean_lab(color_img, parcel.mask, color_lab)
         if lab is not None:
             parcel.color_lab = lab
 
@@ -458,7 +423,6 @@ def extract_parcels(xyz, plane, color_img=None, config: ParcelConfig | None = No
         heights = height_map(xyz, plane)
     if color_img is not None and color_lab is None:
         color_lab = cv2.cvtColor(color_img, cv2.COLOR_BGR2LAB)
-    color_hsv = None if color_img is None else cv2.cvtColor(color_img, cv2.COLOR_BGR2HSV)
     parcels = []
     clipped = [] if partial is not None else None
     contours = (get_parcel_contours(heights, config, ignore_mask, clipped, diagnostics) if regions is None
@@ -467,8 +431,8 @@ def extract_parcels(xyz, plane, color_img=None, config: ParcelConfig | None = No
     for index, contour in enumerate(contours):
         mask = np.zeros(heights.shape, np.uint8)
         cv2.drawContours(mask, [contour], -1, 1, -1)
-        parcel = Parcel(contour, mask.astype(bool), get_parcel_area(contour), get_parcel_circumference(contour))
-        measure_parcel(parcel, xyz, heights, plane, color_img, config, color_lab, color_hsv, diagnostics, index)
+        parcel = Parcel(contour, mask.astype(bool), get_parcel_area(contour))
+        measure_parcel(parcel, xyz, heights, plane, color_img, config, color_lab, diagnostics, index)
         if parcel.area_mm2 is not None and parcel.area_mm2 >= config.min_area_mm2:
             parcels.append(parcel)
             accepted = True

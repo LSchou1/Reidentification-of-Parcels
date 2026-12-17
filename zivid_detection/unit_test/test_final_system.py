@@ -147,3 +147,30 @@ def test_temporal_replay_does_not_mutate_reusable_features():
     original = copy.deepcopy(rows)
     replay(rows, CONFIG)
     assert rows == original
+
+
+def test_catalog_settings_change_matches_and_overviews_are_opt_in():
+    root = Path(__file__).resolve().parents[2] / "data" / "zivid" / "results"
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root) as directory:
+        folder = Path(directory)
+        rows = [record(0, 0), record(1, 0)]
+        for index, (row, circumference) in enumerate(zip(rows, (800, 1400))):
+            row["parcels"][0].update(labels=[], circumference_mm=circumference)
+            if index:
+                row["parcels"][0]["volume_cm3"] *= 5
+        features = folder / "input.jsonl"
+        features.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        settings = folder / "settings.json"
+        settings.write_text(json.dumps({"config": {"weights": {"volume": 0}}}), encoding="utf-8")
+        args = ["--features", str(features), "--output-root", directory]
+        default = run(parse_arguments(args))
+        tuned = run(parse_arguments([*args, "--catalog-settings", str(settings), "--overviews"]))
+        for path, expected in ((default, 2), (tuned, 1)):
+            summary = json.loads((path / "summary.json").read_text(encoding="utf-8"))
+            assert summary["runs"]["run_01"]["modes"]["baseline"]["packages"] == expected
+        assert not (default / "run_01" / "baseline").exists()
+        assert (tuned / "run_01" / "baseline" / "catalog_overview.jpg").is_file()
+        settings.write_text(json.dumps({"config": {"weights": {"perimeter": 0}}}), encoding="utf-8")
+        with pytest.raises(ValueError, match="Invalid feature weights"):
+            run(parse_arguments([*args, "--catalog-settings", str(settings)]))

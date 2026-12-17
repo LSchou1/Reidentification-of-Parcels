@@ -20,7 +20,7 @@ def _steps(parcel: ParcelConfig, compare: CompareConfig, detectors=None):
             "Moving belt only (--speed): the 3D colours are resampled along the belt direction by speed x the "
             "measured 2D-to-3D capture delay (conveyor_color.corrected_cloud_bgr), so colour lines up with geometry.",
         ], "Every feature below."),
-        ("Parcel outline (segmentation)", ["bbox_px", "image_bbox_px", "center_px", "area_px", "circumference_px"],
+        ("Parcel outline (segmentation)", ["bbox_px", "image_bbox_px", "center_px", "area_px"],
          "parcel_features.get_parcel_contours / get_region_contours", [
             f"Threshold the height map at {parcel.min_height_mm} mm and remove the guard mask.",
             f"3D mode: open ({parcel.open_px} px) and close ({parcel.close_px} px), then take every external contour.",
@@ -30,33 +30,23 @@ def _steps(parcel: ParcelConfig, compare: CompareConfig, detectors=None):
             "largest contour; pixels already claimed by an earlier box are excluded.",
             f"Contours within {parcel.fov_margin_px} px of the {'/'.join(parcel.partial_sides)} view edge are "
             "partial parcels (entering/leaving): recorded, never catalogued.",
-            "area_px / circumference_px: contour area and perimeter in point-cloud pixels; bbox_px: bounding box in "
+            "area_px: contour area in point-cloud pixels; bbox_px: bounding box in "
             "point-cloud pixels; image_bbox_px: the same box scaled to 2D image pixels.",
         ], "Defines the mask every other parcel feature is measured in. Not scored directly."),
-        ("Height", ["max_height_mm", "mean_height_mm"], "features/parcel_height.py", [
+        ("Height", ["max_height_mm"], "features/parcel_height.py", [
             f"Keep mask pixels with a finite height above {parcel.min_height_mm} mm (needs >= 10 points).",
-            "max_height_mm = 99th percentile of those heights (robust to spikes); mean_height_mm = their mean.",
-        ], f"max_height_mm is the third of the sorted dimensions (weight {w['dimensions']}) and decides "
-           "'same face up' for label comparison."),
-        ("3D centre", ["center_xyz_mm"], "features/parcel_position.py", [
-            "Mean camera XYZ of the valid above-threshold points.",
-        ], "Diagnostics only."),
-        ("Highest point", ["highest_point_px", "highest_point_xyz_mm"], "features/highest_point.py", [
-            "Median-blur (5 px) the heights inside the mask, outside = 0.",
-            "Take the arg-max cell: its (row, column) and its camera XYZ.",
-        ], "Diagnostics only (a robust top point, e.g. for a gripper)."),
+            "max_height_mm = 99th percentile of those heights (robust to spikes).",
+        ], f"max_height_mm is the third of the sorted dimensions (weight {w['dimensions']}) and is used to report "
+           "whether the same face is up."),
         ("Top-view footprint", [], "parcel_features._top_view", [
             f"Project the valid points onto the conveyor plane and rasterise them on a {parcel.top_view_mm} mm grid "
             "(max height per cell), close 3 px, keep the largest outline and fill it.",
             "This is independent of camera distance and parcel position, so all mm features below use it.",
-        ], "Basis for area, circumference, dimensions, orientation, plane centre and volume."),
-        ("Area", ["area_mm2"], "features/parcel_area.py", [
+        ], "Basis for the minimum-area filter, dimensions, orientation, plane centre and volume."),
+        ("Minimum-area filter (internal)", [], "features/parcel_area.py", [
             "Filled footprint cells x cell area.",
             f"Parcels below {parcel.min_area_mm2:.0f} mm2 are dropped (minimum-area filter).",
-        ], "Filter only."),
-        ("Circumference", ["circumference_mm"], "features/parcel_circumference.py", [
-            "Arc length of the footprint outline x cell size.",
-        ], "Diagnostics only."),
+        ], "Used only to reject small parcel candidates; not saved or compared."),
         ("Length and width", ["length_mm", "width_mm"], "features/parcel_dimensions.py", [
             "Minimum-area rotated rectangle around the footprint outline; long side = length, short side = width.",
         ], f"Sorted with max_height_mm into three dimensions, compared largest-to-largest (weight {w['dimensions']}, "
@@ -71,18 +61,11 @@ def _steps(parcel: ParcelConfig, compare: CompareConfig, detectors=None):
             "Sum over footprint cells of the cell height x cell area (empty cells get the median parcel height).",
             "Assumes the parcel is solid below its visible top.",
         ], f"Physical score, weight {w['volume']}, Gaussian on |log ratio| with tolerance {compare.volume_tolerance}."),
-        ("Hue / saturation / brightness", ["hue_deg", "saturation", "value", "colored_fraction"],
-         "features/parcel_hsv.py", [
-            "HSV of the (corrected) cloud colours inside the mask.",
-            f"Pixels with S >= {parcel.min_saturation} and V >= {parcel.min_value} are 'coloured'; "
-            "colored_fraction is their share.",
-            "hue_deg = saturation-weighted circular mean of coloured pixels, None when < 5 % are coloured.",
-        ], "Diagnostics only."),
-        ("Material colour", ["color_lab"], "features/parcel_color.py (median_lab, material_color)", [
-            "First the median CIE-LAB of the whole mask.",
-            "After label assignment: remove assigned label masks (dilated 5 px) and white paper/glare pixels "
-            "(OpenCV L >= 204, |a|,|b| <= 12); take the median LAB of what remains.",
-            "If less than 25 % remains, retry without the paper rule; if still too little keep the first value.",
+        ("Material colour", ["color_lab"], "features/parcel_color.py (mean_lab, material_color)", [
+            "First the mean CIE-LAB of the whole mask.",
+            "After label assignment: remove only assigned label masks (dilated 5 px) and take the mean LAB of "
+            "what remains. White/grey pixels, including undetected labels and glare, are retained.",
+            "If less than 25 % remains, keep the initial whole-parcel mean.",
         ], f"Physical score, weight {w['color']}, CIE76 tolerance {compare.color_tolerance}; delta-E above "
            f"{compare.color_veto_delta_e} multiplies confidence by {compare.color_veto_factor} (veto)."),
         ("Timestamp", ["timestamp"], "features/timestamp.py", [
@@ -100,7 +83,9 @@ def _steps(parcel: ParcelConfig, compare: CompareConfig, detectors=None):
             "barcode + quiet-zone label.",
         ], f"Decoded values >= {LONG_BARCODE} characters are tracking numbers: a shared one decides the match at "
            f"confidence {compare.barcode_match_confidence}. Shorter values (sort codes) are an identity feature "
-           f"(weight {iw['barcode_values']}); inside a label they add 'barcode' (weight {lw['barcode']})."),
+           f"(weight {iw['barcode_values']}); inside a label they add 'barcode' (weight {lw['barcode']}). "
+           f"Barcode length/height (decoded or not) give the label score 'barcode_size' (weight "
+           f"{lw['barcode_size']}, closest barcode, tolerance {compare.barcode_size_tolerance_mm} mm)."),
         ("Label region", ["labels[].boundary", "corners_px", "area_px"], "label_features.LabelDetector", [
             "YOLO label mode: each YOLO label box is a label ('yolo').",
             "Heuristic mode: from each decoded code, search outward for the first straight colour step on each side "
@@ -109,42 +94,40 @@ def _steps(parcel: ParcelConfig, compare: CompareConfig, detectors=None):
             "'unassigned'.",
         ], f"Labels are paired one-to-one between two sightings (weight {iw['labels']}); only raises confidence."),
         ("Label paper colour", ["labels[].paper_lab"], "features/label_color.py", [
-            "Close and median-blur the image to suppress print; black-hat > 35 marks ink.",
-            "Median LAB of label pixels that are not ink.",
+            "Mean LAB of all label pixels, including print.",
         ], f"Label score 'color' (weight {lw['color']}, tolerance {compare.label_color_tolerance} delta-E)."),
-        ("Label print", ["labels[].ink_ratio", "dhash", "dhash_180"], "features/label_print.py", [
-            "ink_ratio = share of ink pixels in the label mask.",
+        ("Label print", ["labels[].dhash", "dhash_180"], "features/label_print.py", [
             "Rectify the label (long side horizontal, 64 px high), 9x8 difference hash -> 64 bits; also for the "
             "label rotated 180 deg.",
         ], f"Label score 'print' (weight {lw['print']}): identical at <= {compare.print_same_bits} bits, "
            f"unrelated at >= {compare.print_different_bits} bits Hamming distance."),
-        ("Label 3D geometry", ["labels[].length_mm", "width_mm", "area_mm2", "center_xyz_mm", "normal_xyz"],
+        ("Label 3D geometry", ["labels[].length_mm", "width_mm", "area_mm2", "center_xyz_mm"],
          "label_features._measure, features/label_size.py, label_area.py", [
             "Map the label mask to the point cloud (needs >= 12 valid points); fit a plane by SVD.",
             "RANSAC homography (3 px) from image pixels to that plane; transform the label corners.",
-            "length/width = side lengths, area = polygon area, centre = mean corner on the plane, normal = plane "
-            "normal (facing the camera). Barcode length/height/centre use the same homography.",
-        ], f"Label score 'size' (weight {lw['size']}, tolerance {compare.label_size_tolerance_mm} mm + 5 %)."),
-        ("Label height and tilt", ["labels[].height_above_conveyor_mm", "tilt_deg", "orientation_deg"],
-         "features/label_height.py, label_orientation_3d.py", [
-            "Height of the label centre above the conveyor plane; tilt = angle between label and belt normals.",
-            "orientation_deg = label long axis in conveyor XY.",
-        ], "Diagnostics; orientation feeds the label pose angle."),
-        ("Label pose on parcel", ["labels[].on_parcel"], "features/label_placement_3d.py", [
-            "Label centre minus parcel plane centre, expressed along/across the parcel long axis (mm).",
-            "angle_deg = label orientation minus parcel orientation, folded to [-90, 90).",
-            "180 deg (or 90 deg for square parcels) turns are tried when comparing.",
-        ], f"Label scores 'position' (weight {lw['position']}, {compare.label_position_tolerance_mm} mm) and "
+            "length/width = side lengths, area = polygon area, centre = mean corner on the plane. Barcode "
+            "length/height use the same homography.",
+        ], f"Label scores 'size' (weight {lw['size']}, tolerance {compare.label_size_tolerance_mm} mm + 5 %) and "
+           f"'area' (weight {lw['area']}, |log ratio| tolerance {compare.label_area_tolerance}); the centre is "
+           "the label pose origin."),
+        ("Label orientation", ["labels[].orientation_deg"], "features/label_orientation_3d.py", [
+            "Label long axis mapped to 3D and expressed in conveyor XY, folded to [-90, 90).",
+        ], "Feeds the label pose angle."),
+        ("Label pose on parcel", ["labels[].on_parcel"], "features/label_placement.py", [
+            "The label centre is mapped from image pixels to the point-cloud grid and stored as center_uv fractions "
+            "of the parcel's 2D minimum-area rectangle.",
+            "angle_deg remains label orientation minus parcel orientation in conveyor XY, folded to [-90, 90).",
+            "180 deg turns rotate the fractions around [0.5, 0.5]; 90 deg turns are also tried for square parcels.",
+        ], f"Label scores 'position' (weight {lw['position']}, Euclidean fraction distance / sqrt(2), tolerance "
+           f"{compare.label_position_tolerance}) and "
            f"'angle' (weight {lw['angle']}, {compare.label_angle_tolerance_deg} deg)."),
     ]
 
 
-_PARCEL_FIELDS = ("timestamp", "barcodes", "image_bbox_px", "area_mm2", "circumference_mm", "length_mm", "width_mm",
-                  "max_height_mm", "mean_height_mm", "volume_cm3", "orientation_deg", "center_plane_mm",
-                  "center_xyz_mm", "highest_point_px", "highest_point_xyz_mm", "hue_deg", "saturation", "value",
-                  "colored_fraction", "color_lab")
-_LABEL_FIELDS = ("boundary", "texts", "length_mm", "width_mm", "area_mm2", "height_above_conveyor_mm", "tilt_deg",
-                 "orientation_deg", "paper_lab", "ink_ratio", "dhash", "on_parcel")
+_PARCEL_FIELDS = ("timestamp", "barcodes", "image_bbox_px", "length_mm", "width_mm",
+                  "max_height_mm", "volume_cm3", "orientation_deg", "center_plane_mm", "color_lab")
+_LABEL_FIELDS = ("boundary", "texts", "length_mm", "width_mm", "area_mm2", "orientation_deg", "paper_lab", "dhash",
+                 "on_parcel")
 _BARCODE_FIELDS = ("text", "format", "kind", "source", "geometry", "length_mm", "height_mm", "guided_status")
 
 

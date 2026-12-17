@@ -45,9 +45,8 @@ from features.decoded_barcode import label_barcode_values
 from features.helpers import _quad_sides
 from features.label_area import measure_label_area
 from features.label_color import measure_label_color
-from features.label_height import measure_label_height_and_tilt
 from features.label_orientation_3d import _quad_angle_deg, measure_label_orientation
-from features.label_print import _dhash, _rectify, measure_label_print
+from features.label_print import measure_label_print
 from features.label_size import measure_label_size
 
 
@@ -345,7 +344,6 @@ class Barcode:
     format: str | None = None
     length_mm: float | None = None
     height_mm: float | None = None
-    center_xyz_mm: list | None = None
     candidate_id: int | None = field(default=None, repr=False)  # index into LabelDetector.candidates
     # "refined": rotated outline measured inside the SDK box; "sdk_box": only the SDK's axis-aligned box is known;
     # "yolo": the rotated box of the YOLO model.
@@ -382,7 +380,6 @@ class Barcode:
             "read_angle_deg": _round(self.read_angle_deg),
             "length_mm": _round(self.length_mm),
             "height_mm": _round(self.height_mm),
-            "center_xyz_mm": None if self.center_xyz_mm is None else [round(v, 1) for v in self.center_xyz_mm],
         }
         if self.yolo_confidence is not None:
             record["yolo_confidence"] = round(self.yolo_confidence, 3)
@@ -399,16 +396,12 @@ class Label:
     mask: np.ndarray = field(repr=False)  # bool mask in 2D image resolution
     barcodes: list = field(default_factory=list)
     paper_lab: list | None = None  # median CIE-LAB colour of the label paper (OpenCV 8-bit scale)
-    ink_ratio: float | None = None  # fraction of printed pixels on the label
     dhash: int | None = None  # 64-bit perceptual hash of the rectified label (long side horizontal)
     dhash_180: int | None = field(default=None, repr=False)  # same label rotated by 180 deg
     length_mm: float | None = None
     width_mm: float | None = None
     area_mm2: float | None = None
     center_xyz_mm: list | None = None
-    normal_xyz: list | None = None
-    height_above_conveyor_mm: float | None = None
-    tilt_deg: float | None = None  # label normal vs. conveyor normal
     orientation_deg: float | None = None  # long axis in conveyor XY (or image if no plane)
     yolo_confidence: float | None = None
 
@@ -437,12 +430,8 @@ class Label:
             "width_mm": _round(self.width_mm),
             "area_mm2": _round(self.area_mm2, 0),
             "center_xyz_mm": None if self.center_xyz_mm is None else [round(v, 1) for v in self.center_xyz_mm],
-            "normal_xyz": None if self.normal_xyz is None else [round(v, 4) for v in self.normal_xyz],
-            "height_above_conveyor_mm": _round(self.height_above_conveyor_mm),
-            "tilt_deg": _round(self.tilt_deg),
             "orientation_deg": _round(self.orientation_deg),
             "paper_lab": None if self.paper_lab is None else [round(v, 1) for v in self.paper_lab],
-            "ink_ratio": _round(self.ink_ratio, 3),
             "dhash": None if self.dhash is None else f"{self.dhash:016x}",
             "dhash_180": None if self.dhash_180 is None else f"{self.dhash_180:016x}",
         }
@@ -489,7 +478,7 @@ class DetectorConfig:
     text_label_ink: tuple = (0.015, 0.5)  # Allowed strong-ink fraction inside a text-only label; a low minimum retains faint print on colored stickers.
     min_paper_lightness: float = 110.0  # Minimum median LAB L (0..255) for candidate paper; higher excludes darker parcel graphics/materials.
     min_label_contrast: float = 18.0  # Minimum weighted LAB difference between candidate paper and its surroundings.
-    min_surface_height_mm: float = 6.0  # Minimum height above the fitted conveyor plane for 3D points considered parcel surface.
+    min_surface_height_mm: float = 2.0  # Minimum height above the fitted conveyor plane for 3D points considered parcel surface.
     min_surface_around: float = 0.6  # Minimum fraction of the ring around a text-only label that must be parcel surface (0..1).
 
 
@@ -590,7 +579,7 @@ class LabelDetector:
         if diagnostics is not None and diagnostics.wants("labels"):
             diagnostics.record("labels", "print_suppression",
                                image=cv2.cvtColor(np.clip(paper_lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR),
-                               explanation="Print-suppressed colour estimate used for label-paper comparisons.")
+                               explanation="Print-suppressed colour estimate used to find label edges and grow labels.")
             diagnostics.record("labels", "ink_mask", image=ink,
                                explanation="Black-hat print mask used to exclude ink from paper estimates.")
         if self.label_detector == "yolo":
@@ -618,7 +607,9 @@ class LabelDetector:
                     self._measure(label, xyz, mapping, plane, finite)
         elif plane is not None:
             raise ValueError("A conveyor plane needs the xyz point cloud.")
+        lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
         for label in labels:
+            measure_label_color(label, lab)
             if label.orientation_deg is None:
                 label.orientation_deg = _quad_angle_deg(label.corners_px)
         return labels
@@ -1125,8 +1116,7 @@ class LabelDetector:
                            explanation=explanation, seed_bbox_px=[x, y, width, height], **details)
 
     def _describe(self, gray, paper_lab, ink, label):
-        measure_label_color(label, paper_lab, ink)
-        measure_label_print(label, gray, ink)
+        measure_label_print(label, gray)
 
 
     # ---- step 4: metric features
@@ -1146,9 +1136,7 @@ class LabelDetector:
                                   rows * mapping.row_stride + mapping.row_offset]).astype(np.float32)
         centroid = np.median(points, axis=0)
         _, _, vh = np.linalg.svd(points - centroid, full_matrices=False)
-        axes, normal = vh[:2], vh[2]
-        if normal @ (-centroid) < 0:
-            normal = -normal
+        axes = vh[:2]
         plane_uv = (points - centroid) @ axes.T
         homography, inliers = cv2.findHomography(pixels, plane_uv, cv2.RANSAC, 3.0)
         if homography is None:
@@ -1168,15 +1156,10 @@ class LabelDetector:
         corners_uv = to_label_plane(label.corners_px)
         measure_label_size(label, corners_uv)
         measure_label_area(label, corners_uv)
-        center_xyz = to_xyz(corners_uv.mean(axis=0))
-        label.center_xyz_mm = center_xyz.tolist()
-        label.normal_xyz = normal.tolist()
+        label.center_xyz_mm = to_xyz(corners_uv.mean(axis=0)).tolist()
         for barcode in label.barcodes:
-            code_uv = to_label_plane(barcode.corners_px)
-            measure_barcode_size(barcode, code_uv)
-            barcode.center_xyz_mm = to_xyz(code_uv.mean(axis=0)).tolist()
+            measure_barcode_size(barcode, to_label_plane(barcode.corners_px))
         if plane is not None:
-            measure_label_height_and_tilt(label, center_xyz, normal, plane)
             measure_label_orientation(label, corners_uv, to_xyz, plane)
         diagnostics = getattr(self, "diagnostics", None)
         if diagnostics is not None and diagnostics.wants("labels"):
@@ -1185,9 +1168,7 @@ class LabelDetector:
                                mapped_points=len(points),
                                homography_inliers=0 if inliers is None else int(inliers.sum()),
                                label_length_mm=label.length_mm, label_width_mm=label.width_mm,
-                               center_xyz_mm=label.center_xyz_mm,
-                               height_above_conveyor_mm=label.height_above_conveyor_mm,
-                               tilt_deg=label.tilt_deg, orientation_deg=label.orientation_deg)
+                               center_xyz_mm=label.center_xyz_mm, orientation_deg=label.orientation_deg)
 
 
 # --------------------------------------------------------------------------------------- helpers

@@ -9,7 +9,8 @@ team can develop them independently.
 | [model_training](model_training/README.md) | YOLO OBB training, annotation, validation, testing, detection, and Python/MATLAB analysis. |
 | [zivid_detection](zivid_detection/README.md) | Zivid 3D capture, parcel features, barcode detection and catalog matching. |
 | [zxing_decode](zxing_decode/README.md) | Standalone evaluation of saved YOLO barcode boxes with ZXing and the Zivid API. |
-| [features](features/README.md) | Experimental parcel and label measurements; these do not replace catalog matching. |
+| [features](features/) | One module per extracted parcel/label feature, used by `zivid_detection`. |
+| [legacy](legacy/README.md) | Features and prototypes that do not affect re-identification, kept for re-implementation. |
 | [examples](examples/README.md) | Standalone samples and reference code pieces. |
 
 Each module has its own README with setup instructions, commands and tests.
@@ -24,6 +25,11 @@ For calibrated timestamp matching across the back-to-back Live-Flow recordings, 
 `python final_system_test.py --features ..\data\zivid\results\Final-Features\features.jsonl --mode both --calibration ..\data\zivid\calibration\temporal.json --join-recordings`.
 Raw Live-Flow analysis uses 200 mm/s and the EmptyConveyor-RGB empty belt.
 Fresh reports go under ignored `data/zivid/results/Final-System/`.
+Add `--overviews` for package contact sheets or `--catalog-settings FILE` to
+replay with edited comparison weights without changing the saved features.
+Label position uses parcel-relative fractions and a normalized-distance
+default tolerance of 0.0972 (3 × the measured standard deviation); see
+[pipeline details](zivid_detection/PIPELINE_README.md).
 See the module README for calibration and evaluation; unlabelled replay does
 not measure identification accuracy.
 
@@ -39,7 +45,8 @@ matching-replay details.
 model_training/     training module (models/ holds the published checkpoints)
 zivid_detection/    detection module (code, configs, tests, docs)
 examples/           standalone samples, not used by the modules
-features/           experimental parcel and label measurements
+features/           feature extraction modules used by zivid_detection
+legacy/             unused features and prototypes (not run, not tested)
 zxing_decode/       standalone barcode comparison
 data/               local only, ignored by Git (datasets, captures, reports, results)
 ```

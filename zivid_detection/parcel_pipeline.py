@@ -80,15 +80,14 @@ import numpy as np
 
 import _feature_path
 from features.decoded_barcode import parcel_barcode_values
-from features.label_placement_3d import label_pose_on_parcel
-from features.parcel_color import _PAPER_MAX_AB, _PAPER_MIN_L, _paper_mask, material_color
+from features.label_placement import label_placement_on_parcel
+from features.parcel_color import material_color
 from features.parcel_position import _image_bbox
 from features.timestamp import frame_timestamp
 from capture_sequence import build_parser, run, validate_arguments
 from label_features import (ConveyorPlane, Label, LabelDetector, PixelMapping, _fill_quad, draw_candidates,
                             draw_labels, frame_bgr)
-from parcel_features import (Parcel, ParcelConfig, background_mask, empty_belt_mismatch, extract_parcels,
-                             median_lab)
+from parcel_features import Parcel, ParcelConfig, background_mask, empty_belt_mismatch, extract_parcels
 from yolo_detector import DetectorOptions, YoloDetector, add_detector_arguments, detector_options, select
 
 
@@ -357,9 +356,8 @@ class FrameAnalyzer:
             assigned, unassigned = assign_labels(parcels, labels, mapping, xyz.shape,
                                                  diagnostics=self.diagnostics)
         with self.timings.measure("material_color"):
-            paper = _paper_mask(color_lab, _PAPER_MIN_L, _PAPER_MAX_AB)
             for index, (parcel, parcel_labels) in enumerate(zip(parcels, assigned)):
-                material_color(parcel, parcel_labels, cloud_bgr, mapping, color_lab=color_lab, paper_mask=paper,
+                material_color(parcel, parcel_labels, cloud_bgr, mapping, color_lab=color_lab,
                                diagnostics=self.diagnostics, parcel_index=index)
         if not parcels and self.diagnostics is not None and self.diagnostics.wants("assembly"):
             self.diagnostics.record("assembly", "material_color", status="not applicable",
@@ -368,15 +366,15 @@ class FrameAnalyzer:
         timestamp = frame_timestamp(frame)
         observations = [
             ParcelObservation(parcel, parcel_labels, timestamp,
-                              [label_pose_on_parcel(label, parcel, plane) for label in parcel_labels],
+                              [label_placement_on_parcel(label, parcel, mapping) for label in parcel_labels],
                               _image_bbox(parcel.contour, mapping))
             for parcel, parcel_labels in zip(parcels, assigned)
         ]
         if self.diagnostics is not None and self.diagnostics.wants("assembly"):
             self.diagnostics.record(
-                "assembly", "label_pose_on_parcel",
+                "assembly", "label_placement_on_parcel",
                 status="completed" if any(observation.labels for observation in observations) else "no candidates",
-                explanation="Label centre offsets and angle in each assigned parcel's own frame.",
+                explanation="Label centre fractions in the parcel's 2D bounding box and angle relative to the parcel.",
                 poses={f"P{index}": observation.label_poses
                        for index, observation in enumerate(observations) if observation.labels})
         analysis = FrameAnalysis(observations, unassigned, timestamp, bgr, mapping,
@@ -459,11 +457,6 @@ def draw_analysis(analysis: FrameAnalysis):
         parcel = observation.parcel
         contour = np.round(parcel.contour.reshape(-1, 2) * scale + offset).astype(np.int32)
         cv2.polylines(canvas, [contour], True, (255, 0, 255), 3)
-        if parcel.highest_point_px is not None:
-            row, column = parcel.highest_point_px
-            center = tuple(np.round(np.array([column, row]) * scale + offset).astype(int))
-            cv2.circle(canvas, center, 12, (255, 255, 255), -1)
-            cv2.circle(canvas, center, 8, (0, 0, 255), -1)
         x, y = contour.min(axis=0)
         text = f"P{index}"
         if parcel.length_mm is not None:
@@ -478,11 +471,10 @@ def describe(analysis: FrameAnalysis):
              + f"{len(analysis.unassigned_labels)} label(s) not on a parcel"]
     for index, observation in enumerate(analysis.parcels):
         p = observation.parcel
-        hue = "none" if p.hue_deg is None else f"{p.hue_deg:.0f} deg"
         lines.append(
             f"  P{index}: {p.length_mm:.0f} x {p.width_mm:.0f} mm, height {p.max_height_mm:.0f} mm, "
-            f"area {p.area_mm2 / 100:.0f} cm2, volume {p.volume_cm3:.0f} cm3, hue {hue}, "
-            f"saturation {p.saturation:.0f} | barcodes {observation.barcodes or '-'} | {len(observation.labels)} label(s)"
+            f"volume {p.volume_cm3:.0f} cm3 "
+            f"| barcodes {observation.barcodes or '-'} | {len(observation.labels)} label(s)"
         )
         for label in observation.labels:
             size = f"{label.length_mm:.0f} x {label.width_mm:.0f} mm" if label.length_mm is not None else f"{label.area_px} px"

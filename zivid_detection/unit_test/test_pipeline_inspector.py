@@ -95,8 +95,8 @@ class InspectorTests(unittest.TestCase):
         self.assertTrue(_same_parcel_features(current, [observation()]))
         current[0]["labels"] = [{"boundary": "paper_region", "texts": ["PKG"], "corners_px": [[0, 0]],
                                  "length_mm": 10.0, "width_mm": 8.0, "paper_lab": [230, 128, 128],
-                                 "ink_ratio": 0.1, "dhash": "1", "dhash_180": "1",
-                                 "on_parcel": {"offset_along_mm": 5.0}}]
+                                 "dhash": "1", "dhash_180": "1",
+                                 "on_parcel": {"center_uv": [0.5, 0.5], "angle_deg": 0.0}}]
         self.assertFalse(_same_parcel_features(current, [dict(observation(), labels=[
             {**current[0]["labels"][0], "corners_px": [[1, 0]]}])]))
 
@@ -149,8 +149,11 @@ class InspectorTests(unittest.TestCase):
 
         text = feature_walkthrough(analysis)
 
-        for heading in ("Highest point", "Volume", "Material colour", "Timestamp", "Label pose on parcel"):
+        for heading in ("Minimum-area filter (internal)", "Volume", "Material colour", "Timestamp",
+                        "Label pose on parcel"):
             self.assertIn(heading, text)
+        self.assertNotIn("Circumference", text)
+        self.assertNotIn("| area_mm2 |", text)
         self.assertIn(f"| volume_cm3 | {parcel.to_dict()['volume_cm3']} |", text)
 
 

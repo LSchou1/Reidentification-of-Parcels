@@ -1,4 +1,4 @@
-"""Ink coverage and fingerprint of the label print."""
+"""Fingerprint of the label print."""
 
 import cv2
 import numpy as np
@@ -22,8 +22,7 @@ def _dhash(image):
     return int(sum(1 << i for i, bit in enumerate(bits) if bit))
 
 
-def measure_label_print(label, gray, ink):
-    label.ink_ratio = float(ink[label.mask].mean()) if label.mask.any() else None
+def measure_label_print(label, gray):
     rectified = _rectify(gray, label.corners_px)
     label.dhash = _dhash(rectified)
     label.dhash_180 = _dhash(cv2.rotate(rectified, cv2.ROTATE_180))

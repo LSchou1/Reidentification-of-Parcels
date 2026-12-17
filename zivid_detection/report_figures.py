@@ -276,8 +276,6 @@ def _top_view(analyzer, analysis, trace, cell_mm=1.0):
             continue
         rect = cv2.minAreaRect(((points[:, :2] - origin) / cell_mm).astype(np.float32))
         cv2.polylines(canvas, [np.round(cv2.boxPoints(rect)).astype(np.int32)], True, (0, 0, 0), 2)
-        if parcel.highest_point_xyz_mm is not None:
-            cv2.circle(canvas, cell(plane.to_plane_coords(parcel.highest_point_xyz_mm)), 7, (255, 255, 255), -1)
         for label in observation.labels:
             if label.center_xyz_mm is not None:
                 cv2.circle(canvas, cell(plane.to_plane_coords(label.center_xyz_mm)), 6, (0, 0, 0), -1)
