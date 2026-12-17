@@ -16,7 +16,6 @@ from pipeline_diagnostics import DiagnosticTrace
 
 def observation():
     return {
-        "bbox_px": [10, 20, 90, 80],
         "image_bbox_px": [20, 40, 180, 160],
         "length_mm": 400.0,
         "width_mm": 250.0,
@@ -93,6 +92,7 @@ class InspectorTests(unittest.TestCase):
         saved = [dict(observation(), length_mm=410.0)]
         self.assertFalse(_same_parcel_features(current, saved))
         self.assertTrue(_same_parcel_features(current, [observation()]))
+        self.assertTrue(_same_parcel_features(current, [dict(observation(), dimensions_mm=[400.0, 250.0, 60.0])]))
         current[0]["labels"] = [{"boundary": "paper_region", "texts": ["PKG"], "corners_px": [[0, 0]],
                                  "length_mm": 10.0, "width_mm": 8.0, "paper_lab": [230, 128, 128],
                                  "ink_ratio": 0.3,
@@ -154,7 +154,8 @@ class InspectorTests(unittest.TestCase):
                         "Label pose on parcel"):
             self.assertIn(heading, text)
         self.assertNotIn("Circumference", text)
-        self.assertNotIn("| area_mm2 |", text)
+        for field in ("area_mm2", "area_px", "center_px", "center_plane_mm", "image_bbox_px"):
+            self.assertNotIn(f"| {field} |", text)
         self.assertIn(f"| volume_cm3 | {parcel.to_dict()['volume_cm3']} |", text)
 
 

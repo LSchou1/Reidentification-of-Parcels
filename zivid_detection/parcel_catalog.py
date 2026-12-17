@@ -166,8 +166,10 @@ def _match_stickers(a, b, turns, cfg, *, barcode=False):
 
 def dimensions(observation):
     """Three dimensions in descending order, regardless of which face is up."""
-    values = [observation.get(key) for key in ("length_mm", "width_mm", "max_height_mm")]
-    return None if any(not v for v in values) else sorted(values, reverse=True)
+    values = observation.get("dimensions_mm")
+    if values is None:
+        values = [observation.get(key) for key in ("length_mm", "width_mm", "max_height_mm")]
+    return None if len(values) != 3 or any(not v for v in values) else sorted(values, reverse=True)
 
 
 def compare_identity(a: dict, b: dict, config: CompareConfig | None = None):

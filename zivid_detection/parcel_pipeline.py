@@ -140,13 +140,16 @@ class ParcelObservation:
 
     def to_dict(self):
         poses = self.label_poses or [None] * len(self.labels)
-        return {
+        record = {
             "timestamp": None if self.timestamp is None else self.timestamp.isoformat(),
             "barcodes": self.barcodes,
             **self.parcel.to_dict(),
             "image_bbox_px": self.image_bbox_px,
             "labels": [{**label.to_dict(), "on_parcel": pose} for label, pose in zip(self.labels, poses)],
         }
+        if self.parcel.center_plane_mm is not None:
+            record["center_plane_mm"] = [round(float(v), 1) for v in self.parcel.center_plane_mm]
+        return record
 
 
 @dataclass
@@ -283,7 +286,7 @@ class FrameAnalyzer:
                                background_margin_px=config.background_margin_px)
         return analyzer
 
-    def analyze(self, frame) -> FrameAnalysis:
+    def analyze(self, frame, *, track_positions=False) -> FrameAnalysis:
         recording = self.recorder is not None and self.recorder.active
         point_cloud = frame.point_cloud()
         with self.timings.measure("copy_xyz"):
@@ -339,7 +342,7 @@ class FrameAnalyzer:
             parcels = extract_parcels(xyz, plane, config=self.parcel_config, ignore_mask=ignore_mask,
                                      heights=heights, partial=partial_parcels,
                                      regions=regions, diagnostics=self.diagnostics,
-                                     region_dilation_px=region_dilation_px, frame=frame)
+                                     region_dilation_px=region_dilation_px, frame=frame, track_positions=track_positions)
 
         yolo_barcodes = () if options.barcode == "api" else select(
             detections, "barcode", yolo_cfg.guided_confidence if options.barcode in ("yolo-guided", "hybrid")

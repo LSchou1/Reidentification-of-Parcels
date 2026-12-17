@@ -19,7 +19,7 @@ from label_features import ConveyorPlane, PixelMapping
 from pipeline_diagnostics import DiagnosticTrace
 from yolo_detector import DetectorOptions
 from parcel_features import Parcel, ParcelConfig, background_mask, empty_belt_mismatch, extract_parcels
-from parcel_pipeline import (FrameAnalysis, FrameAnalyzer, ResultWriter, StageTimings, _init_saved_worker, assign_labels, main,
+from parcel_pipeline import (FrameAnalysis, FrameAnalyzer, ParcelObservation, ResultWriter, StageTimings, _init_saved_worker, assign_labels, main,
                              parse_arguments, saved_frame_results)
 
 SAMPLE_DIR = Path(__file__).resolve().parents[2] / "data" / "zivid" / "fixtures" / "Standstill-Capture-Baseline"
@@ -108,9 +108,13 @@ class ParcelFeatureTests(unittest.TestCase):
         record = observation.to_dict()
         expected_volume = cv2.contourArea(observation.parcel.contour) * 0.96 ** 2 * 40 / 1000
         self.assertAlmostEqual(record["volume_cm3"], expected_volume, delta=0.05)
-        self.assertEqual(record["max_height_mm"], 120.0)
-        self.assertAlmostEqual(record["length_mm"], 149 * 0.96, delta=0.1)
-        self.assertNotIn("squareness", record)
+        self.assertEqual(observation.parcel.max_height_mm, 120.0)
+        self.assertAlmostEqual(record["dimensions_mm"][0], 149 * 0.96, delta=0.1)
+        self.assertEqual(record["dimensions_mm"][1], 120.0)
+        self.assertEqual(set(record), {
+            "timestamp", "barcodes", "dimensions_mm",
+            "volume_cm3", "color_lab", "image_bbox_px", "labels",
+        })
         np.testing.assert_array_equal(record["color_lab"], cv2.cvtColor(bgr[:1, :1], cv2.COLOR_BGR2LAB)[0, 0])
         label = record["labels"][0]
         self.assertEqual((label["length_mm"], label["width_mm"]), (57.6, 38.4))
@@ -118,10 +122,15 @@ class ParcelFeatureTests(unittest.TestCase):
         np.testing.assert_array_equal(label["paper_lab"], cv2.cvtColor(bgr[91:92, 101:102], cv2.COLOR_BGR2LAB)[0, 0])
         self.assertNotIn("dhash", label)
         self.assertNotIn("orientation_deg", label)
+        self.assertNotIn("center_px", label)
+        self.assertNotIn("area_px", label)
         np.testing.assert_allclose(label["on_parcel"]["center_uv"], [90 / 190, 60 / 130])
         barcode = label["barcodes"][0]
         self.assertEqual(barcode["on_parcel"]["angle_deg"], -90.0)
         self.assertEqual(barcode["length_mm"], 19.2)
+        self.assertNotIn("angle_deg", barcode)
+        self.assertNotIn("read_angle_deg", barcode)
+        self.assertNotIn("center_px", barcode)
 
     def test_studio_transform_and_motion_correction_feed_parcel_and_barcode_analysis(self):
         from datetime import datetime
@@ -197,6 +206,14 @@ class ParcelFeatureTests(unittest.TestCase):
         shared = extract_parcels(xyz, plane, heights=plane.heights(xyz).astype(np.float32))
         self.assertEqual(len(plain), 1)
         self.assertEqual([p.to_dict() for p in plain], [p.to_dict() for p in shared])
+
+    def test_plane_position_is_only_calculated_for_calibrated_replay(self):
+        xyz, plane = scene([(60, 70, 90, 130, 45.0)])
+        standard = extract_parcels(xyz, plane)[0]
+        tracked = extract_parcels(xyz, plane, track_positions=True)[0]
+        self.assertIsNone(standard.center_plane_mm)
+        self.assertNotIn("center_plane_mm", ParcelObservation(standard).to_dict())
+        self.assertEqual(len(ParcelObservation(tracked).to_dict()["center_plane_mm"]), 2)
 
     def test_box_passes_the_area_filter_and_border_objects_are_ignored(self):
         self.assertEqual(ParcelConfig().min_height_mm, 2.0)
@@ -377,9 +394,9 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(set(parcels), {("1085177903",), ("BG1",)})  # side rail is not a parcel
         dpd, amazon = parcels[("1085177903",)], parcels[("BG1",)]
         self.assertEqual(len(dpd["labels"]), 2)
-        self.assertAlmostEqual(amazon["length_mm"], 312, delta=15)
-        self.assertAlmostEqual(amazon["width_mm"], 222, delta=15)
-        self.assertGreater(dpd["max_height_mm"], amazon["max_height_mm"])
+        self.assertAlmostEqual(amazon["dimensions_mm"][0], 312, delta=15)
+        self.assertAlmostEqual(amazon["dimensions_mm"][1], 222, delta=15)
+        self.assertGreater(dpd["dimensions_mm"][2], amazon["dimensions_mm"][2])
 
 
 class ConveyorColorTest(unittest.TestCase):

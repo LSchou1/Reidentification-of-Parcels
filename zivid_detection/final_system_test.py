@@ -239,7 +239,8 @@ def run(args):
                 for path in paths:
                     started = time.perf_counter()
                     with zivid.Frame(path) as frame:
-                        record = {"file": str(path.resolve()), **analyzer.analyze(frame).to_dict()}
+                        analysis = analyzer.analyze(frame, track_positions=temporal is not None)
+                        record = {"file": str(path.resolve()), **analysis.to_dict()}
                     elapsed = time.perf_counter() - started
                     analysis_times.append(elapsed)
                     record["offline_analysis_s"] = elapsed

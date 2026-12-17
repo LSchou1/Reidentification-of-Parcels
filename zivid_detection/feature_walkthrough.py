@@ -17,7 +17,7 @@ def _steps(parcel: ParcelConfig, compare: CompareConfig, detectors=None):
             "For a moving belt, project the shifted cloud points and sample colours bilinearly with the report's "
             "90 ms delay. YOLO uses the aligned image and SDK barcode boxes are mapped into it.",
         ], "Provides the depth and colour grids for the measurements below."),
-        ("Parcel outline (segmentation)", ["bbox_px", "image_bbox_px", "center_px", "area_px"],
+        ("Parcel outline (segmentation)", [],
          "parcel_features.get_parcel_contours / get_region_contours", [
             f"Threshold the height map at {parcel.min_height_mm} mm and remove the guard mask.",
             f"3D mode: open ({parcel.open_px} px) and close ({parcel.close_px} px), then take every external contour.",
@@ -27,10 +27,8 @@ def _steps(parcel: ParcelConfig, compare: CompareConfig, detectors=None):
             "largest contour; pixels already claimed by an earlier box are excluded.",
             f"Contours within {parcel.fov_margin_px} px of the {'/'.join(parcel.partial_sides)} view edge are "
             "partial parcels (entering/leaving): recorded, never catalogued.",
-            "area_px: contour area in point-cloud pixels; bbox_px: bounding box in "
-            "point-cloud pixels; image_bbox_px: the same box scaled to 2D image pixels.",
-        ], "Defines the mask every other parcel feature is measured in. Not scored directly."),
-        ("Bounding cube", ["length_mm", "width_mm", "max_height_mm"],
+        ], "Defines the mask used for parcel measurements."),
+        ("Bounding cube", ["dimensions_mm"],
          "features/bounding_cube/parcel_bounding_cube.py", [
             "Fit the smallest rotated rectangle around the parcel outline in cloud pixels.",
             "Convert its sides to mm with camera intrinsics and mean surface height.",
@@ -39,7 +37,7 @@ def _steps(parcel: ParcelConfig, compare: CompareConfig, detectors=None):
         ("Minimum-area filter (internal)", [], "parcel_features._top_view", [
             f"Project the valid points onto the conveyor plane on a {parcel.top_view_mm} mm grid.",
             f"Use the filled footprint to reject parcels below {parcel.min_area_mm2:.0f} mm².",
-        ], "The footprint also provides the belt-plane centre used in passage tracking."),
+        ], "Candidate filtering."),
         ("Volume", ["volume_cm3"], "features/volume/parcel_volume.py", [
             "Multiply outline area in pixels by the pixel area at median height and by that median height.",
         ], f"Relative deviation with tolerance {compare.volume_tolerance:.0%}."),
@@ -59,7 +57,7 @@ def _steps(parcel: ParcelConfig, compare: CompareConfig, detectors=None):
             "Each code joins the label containing its centre; decoded codes outside all labels get a "
             "barcode + quiet-zone label.",
         ], "A shared decoded value matches. If both sides have decoded values and none is shared, reject the pair."),
-        ("Label region", ["labels[].boundary", "corners_px", "area_px"], "label_features.LabelDetector", [
+        ("Label region", [], "label_features.LabelDetector", [
             "YOLO label mode: each YOLO label box is a label ('yolo').",
             "Heuristic mode: from each decoded code, search outward for the first straight colour step on each side "
             "('paper_region'), grow over matching paper, and (if enabled) add text-only labels from print blocks.",
@@ -84,11 +82,9 @@ def _steps(parcel: ParcelConfig, compare: CompareConfig, detectors=None):
     ]
 
 
-_PARCEL_FIELDS = ("timestamp", "barcodes", "image_bbox_px", "length_mm", "width_mm",
-                  "max_height_mm", "volume_cm3", "center_plane_mm", "color_lab")
-_LABEL_FIELDS = ("boundary", "texts", "length_mm", "width_mm", "paper_lab", "ink_ratio",
-                 "on_parcel")
-_BARCODE_FIELDS = ("text", "format", "kind", "source", "geometry", "length_mm", "height_mm", "on_parcel", "guided_status")
+_PARCEL_FIELDS = ("timestamp", "barcodes", "dimensions_mm", "volume_cm3", "color_lab")
+_LABEL_FIELDS = ("length_mm", "width_mm", "paper_lab", "ink_ratio", "on_parcel")
+_BARCODE_FIELDS = ("text", "length_mm", "height_mm", "on_parcel")
 
 
 def _cell(value):
@@ -132,18 +128,16 @@ def feature_walkthrough(analysis, parcel_config=None, compare_config=None, detec
         labels = parcel.get("labels", [])
         if not labels:
             continue
-        lines += [f"### Labels on P{index}", ""]
-        lines += _table([(f"P{index}.L{j}", label) for j, label in enumerate(labels)], _LABEL_FIELDS) + [""]
+        actual_labels = [(f"P{index}.L{j}", label) for j, label in enumerate(labels)
+                         if label.get("boundary") != "barcode_only"]
+        if actual_labels:
+            lines += [f"### Labels on P{index}", ""] + _table(actual_labels, _LABEL_FIELDS) + [""]
         codes = [(f"P{index}.L{j}.B{k}", code) for j, label in enumerate(labels)
                  for k, code in enumerate(label.get("barcodes", []))]
         if codes:
             lines += [f"### Barcodes on P{index}", ""] + _table(codes, _BARCODE_FIELDS) + [""]
-    unassigned = [label.to_dict() for label in analysis.unassigned_labels]
+    unassigned = [label.to_dict() for label in analysis.unassigned_labels if label.boundary != "barcode_only"]
     if unassigned:
         lines += ["### Unassigned labels", ""]
         lines += _table([(f"U{j}", label) for j, label in enumerate(unassigned)], _LABEL_FIELDS) + [""]
-    partial = [partial.to_dict() for partial in analysis.partial_parcels]
-    if partial:
-        lines += ["### Partial parcels (not catalogued)", ""]
-        lines += _table([(f"X{j}", p) for j, p in enumerate(partial)], ("bbox_px", "clipped", "visible_area_mm2"))
     return "\n".join(lines) + "\n"

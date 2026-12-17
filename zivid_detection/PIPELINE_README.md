@@ -103,7 +103,7 @@ arbitrary maximum lap time rejects a parcel that missed a lap or stopped.
 
 The report's fixed timing window applies in the ordinary catalog. Final-system baseline replay disables it, and
 calibrated passage replay uses its own measured minimum lap. The latter requires measured minimum lap, maximum continuity gap,
-position tolerance and signed plane velocity. Live-Flow runs at 200 mm/s with
+position tolerance and signed plane velocity. Only raw analysis in this calibrated experiment writes conveyor-plane positions for replay. Live-Flow runs at 200 mm/s with
 a lap of about 185-189 s (`min_lap_s` 170). The two READMEs contain commands,
 prerequisites and the deferred labelled evaluation procedure. Catalog size,
 temporal eligibility and synthetic tests cannot prove real-data identity
@@ -288,9 +288,8 @@ rotated outline is measured inside each box, enlarged by 10 %:
      image pixels.
 - **Matrix:** Otsu threshold, closing, the largest dark blob → minimum-area rectangle. It must be roughly square and
   fit the SDK box.
-- **Fallback:** if the outline can't be measured, the SDK box is kept (`geometry: "sdk_box"`), without angle or size.
-- **Read direction:** every decoded code also reports `read_angle_deg`, the SDK read direction in [0, 360)° clockwise
-  as displayed (0 = upright, 180 = upside down), also with the `sdk_box` fallback.
+- **Fallback:** if the outline cannot be measured, keep the SDK box (`geometry: "sdk_box"`).
+- The SDK read direction guides barcode refinement. The exported sticker angle is relative to the parcel.
 
 ### 4.3 Label around a barcode
 A shipping label is a light, evenly coloured sheet with print on it. The idea is simple: start at the barcode and look
@@ -411,7 +410,7 @@ best sighting, because each sighting may show another side or turn. All settings
 2. **Decoded barcodes.** A shared decoded value matches. If both sightings have decoded values and none is shared,
    reject the pair. Continue when a decoded value is missing on either side.
 3. **Universal features.** Compute symmetric relative deviations for volume and each of the three sorted
-   dimensions, and CIE76 distance for Lab. Convert each deviation to a Gaussian similarity and multiply the
+   dimensions (saved as `dimensions_mm`), and CIE76 distance for Lab. Convert each deviation to a Gaussian similarity and multiply the
    similarities raised to their weights. Reject pairs below the universal threshold (0.50 by default).
 4. **Occasional features.** Pair labels and barcodes separately using Hungarian assignment. Both use their
    sorted sizes, relative angle and normalized placement. Labels also use colour and ink ratio. Try each

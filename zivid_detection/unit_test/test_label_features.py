@@ -17,6 +17,7 @@ from label_features import (
     DetectorConfig,
     LabelDetector,
 )
+from features.label_orientation import long_axis
 from features.sticker_size import sticker_size
 from pipeline_diagnostics import DiagnosticTrace
 from yolo_detector import YoloDetection
@@ -176,8 +177,7 @@ class SyntheticLabelTests(unittest.TestCase):
         self.assertEqual(len(labels), 1)
         barcode = labels[0].barcodes[0]
         self.assertEqual(barcode.geometry, "refined")
-        self.assertAlmostEqual(abs(barcode.to_dict()["angle_deg"]) % 180, 30.0, delta=2)
-        self.assertAlmostEqual(barcode.to_dict()["read_angle_deg"], 330.0, delta=0.1)  # SDK direction, kept in full
+        self.assertAlmostEqual(abs((long_axis(barcode.corners_px) + 90) % 180 - 90), 30.0, delta=2)
         bars_length_px = barcode_bars("PKG-12345").shape[1]
         self.assertAlmostEqual(barcode.length_mm, bars_length_px * PIXEL_PITCH_MM, delta=0.15 * bars_length_px * PIXEL_PITCH_MM)
 
@@ -190,7 +190,7 @@ class SyntheticLabelTests(unittest.TestCase):
             labels = self.detect(image, xyz, [observation], LabelDetector(strict))
             self.assertEqual(labels[0].barcodes[0].geometry, geometry)
         refined = self.detect(image, xyz, [with_direction], LabelDetector(strict))[0].barcodes[0]
-        self.assertAlmostEqual(abs(refined.to_dict()["angle_deg"]) % 180, 30.0, delta=1)
+        self.assertAlmostEqual(abs((long_axis(refined.corners_px) + 90) % 180 - 90), 30.0, delta=1)
 
     def test_code_printed_directly_on_parcel_is_not_reported_as_paper_label(self):
         labels = self.detect(*synthetic_scene(label=False), [code_observation(label=False)])

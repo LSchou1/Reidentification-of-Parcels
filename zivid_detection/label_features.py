@@ -9,7 +9,7 @@ Pipeline (per frame):
      Inside each SDK box, the rotated barcode outline is measured from the image gradients (bar band and code
      length; the bar direction too, unless the SDK gave it). Nothing is decoded or discovered outside the SDK
      boxes. If the outline cannot be measured, the SDK box is kept and marked as ``geometry: "sdk_box"``
-     (approximate: no outline angle or size is reported, but ``read_angle_deg`` still is for decoded codes).
+     to identify the fallback geometry.
   3. Find the label (paper) edges around each code: the first straight colour/brightness step on each
      side in a print-removed LAB image. Worn or crumpled labels have no clean straight edges; for them the
      region with the paper colour under the code is grown instead. If neither gives a plausible label
@@ -48,11 +48,6 @@ from report_features import measure_sticker_size
 # --------------------------------------------------------------------------------------------- geometry
 def _quad_sides(quad):
     return float(np.linalg.norm(quad[1] - quad[0])), float(np.linalg.norm(quad[2] - quad[1]))
-
-
-def _quad_angle_deg(quad):
-    dx, dy = quad[1] - quad[0]
-    return (float(np.degrees(np.arctan2(dy, dx))) + 90) % 180 - 90
 
 
 def _ordered_quad(points):
@@ -360,8 +355,6 @@ class Barcode:
     # "yolo": the rotated box of the YOLO model.
     geometry: str = "refined"
     sdk_box_px: tuple | None = None  # (x, y, width, height) reported by the Zivid barcode API
-    # SDK read direction in image pixels, [0, 360) clockwise as displayed (0 = upright, 180 = upside down).
-    read_angle_deg: float | None = None
     source: str = "zivid"  # "zivid", "yolo" (YOLO box, not decoded) or "zivid+yolo" (SDK code inside a YOLO box)
     yolo_confidence: float | None = None
     # --barcode-detector yolo-guided only: "decoded", "sdk_candidate_not_decoded" or "missed_by_sdk".
@@ -382,7 +375,6 @@ class Barcode:
         return self.corners_px.mean(axis=0)
 
     def to_dict(self):
-        refined = self.geometry in ("refined", "yolo")
         record = {
             "text": self.text,
             "format": self.format,
@@ -392,9 +384,6 @@ class Barcode:
             "geometry": self.geometry,
             "sdk_box_px": None if self.sdk_box_px is None else [int(v) for v in self.sdk_box_px],
             "corners_px": np.round(self.corners_px, 1).tolist(),
-            "center_px": np.round(self.center_px, 1).tolist(),
-            "angle_deg": round(_quad_angle_deg(self.corners_px), 1) if refined else None,
-            "read_angle_deg": _round(self.read_angle_deg),
             "length_mm": _round(self.length_mm),
             "height_mm": _round(self.height_mm),
         }
@@ -421,10 +410,6 @@ class Label:
     ink_ratio: float | None = None
 
     @property
-    def center_px(self):
-        return self.corners_px.mean(axis=0)
-
-    @property
     def area_px(self):
         return int(self.mask.sum())
 
@@ -438,8 +423,6 @@ class Label:
             "texts": self.texts,
             "barcodes": [barcode.to_dict() for barcode in self.barcodes],
             "corners_px": np.round(self.corners_px, 1).tolist(),
-            "center_px": np.round(self.center_px, 1).tolist(),
-            "area_px": self.area_px,
             "length_mm": _round(self.length_mm),
             "width_mm": _round(self.width_mm),
             "paper_lab": None if self.paper_lab is None else [round(v, 1) for v in self.paper_lab],
@@ -657,7 +640,7 @@ class LabelDetector:
             if quad is None:
                 quad = _box_quad(box)
             barcode = Barcode(quad, observation.kind, observation.text, observation.format, geometry=geometry,
-                              sdk_box_px=tuple(observation.box_px), read_angle_deg=observation.read_angle_deg)
+                              sdk_box_px=tuple(observation.box_px))
             status = (f"barcode (decoded {barcode.format}: {barcode.text})" if barcode.decoded
                       else "unconfirmed 1d candidate (not decoded)")
             record = self._record(barcode, metrics, status)

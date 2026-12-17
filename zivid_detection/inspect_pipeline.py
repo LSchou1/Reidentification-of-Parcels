@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from feature_walkthrough import feature_walkthrough
-from parcel_catalog import ParcelCatalog, _config_from_dict, _same_file_key
+from parcel_catalog import ParcelCatalog, _config_from_dict, _same_file_key, dimensions
 from passage_tracking import TemporalConfig
 from parcel_pipeline import draw_analysis, make_analyzer
 from pipeline_diagnostics import DiagnosticTrace, WORKFLOWS
@@ -144,9 +144,9 @@ def _same_parcel_features(current, saved):
     if len(current) != len(saved):
         return False
     for actual, expected in zip(current, saved):
-        if not _same_fields(actual, expected, (
-                "bbox_px", "image_bbox_px", "length_mm", "width_mm", "max_height_mm", "volume_cm3",
-                "color_lab", "barcodes")):
+        if not _same_fields(actual, expected, ("image_bbox_px", "volume_cm3", "color_lab", "barcodes")):
+            return False
+        if not _same_value(dimensions(actual), dimensions(expected)):
             return False
         labels_a, labels_b = actual.get("labels", []), expected.get("labels", [])
         if len(labels_a) != len(labels_b):
@@ -161,8 +161,10 @@ def _same_parcel_features(current, saved):
                 return False
             for barcode_a, barcode_b in zip(barcodes_a, barcodes_b):
                 if not _same_fields(barcode_a, barcode_b, (
-                        "text", "format", "kind", "geometry", "sdk_box_px", "corners_px", "guided_status",
-                        "length_mm", "height_mm", "on_parcel")):
+                        "text", "format", "kind", "geometry", "sdk_box_px", "corners_px",
+                        "length_mm", "height_mm")):
+                    return False
+                if not _same_value(barcode_a.get("on_parcel"), barcode_b.get("on_parcel")):
                     return False
     return True
 
