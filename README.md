@@ -4,6 +4,24 @@ Shared repository for the bachelor project on re-identifying parcels in a
 CEP bulk flow. Each part of the project lives in its own module folder so the
 team can develop them independently.
 
+## Test 12 with Live-Flow passage tracking
+
+Run from the repository root with the original Live-Flow captures and the
+[Zivid and YOLO environment](zivid_detection/README.md).
+
+~~~sh
+python zivid_detection/parcel_catalog.py --dataset Live-Flow --parcel-detector yolo --label-detector yolo --barcode-detector hybrid --timings
+~~~
+
+Live-Flow uses the original dimension and volume measurements, 90° matching
+and Test 12 thresholds. The tracker uses measured conveyor-plane centers and
+the November 27 calibration in [datasets.json](zivid_detection/datasets.json).
+Its minimum lap rule replaces the fixed timestamp gate. Other datasets retain
+their existing defaults. Each run rebuilds only its own output directory
+under `data/zivid/results/Test12-Tracking/Live-Flow/`.
+The catalog records passage decisions. The pairwise CSV scores appearance
+independently of passage assignment.
+
 | Module | Contents |
 | --- | --- |
 | [model_training](model_training/README.md) | YOLO OBB training, annotation, validation, testing, detection, and Python/MATLAB analysis. |

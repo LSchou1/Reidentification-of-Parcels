@@ -742,6 +742,8 @@ class Dataset:
     conveyor_transform: Path | None
     output_dir: Path
     results_root: Path
+    compare: CompareConfig = field(default_factory=CompareConfig)
+    temporal: TemporalConfig | None = None
 
 
 def load_datasets(manifest=DEFAULT_MANIFEST):
@@ -764,7 +766,8 @@ def load_datasets(manifest=DEFAULT_MANIFEST):
         speed = merged.get("speed_mm_s", 0)
         datasets[name] = Dataset(name, path(merged["input"]), None if speed is None else float(speed),
                                  path(merged.get("empty_conveyor")), path(merged.get("conveyor_transform")),
-                                 root / name, root)
+                                 root / name, root, CompareConfig(**merged.get("compare", {})),
+                                 TemporalConfig(**merged["temporal"]) if merged.get("temporal") else None)
     return datasets
 
 
@@ -843,6 +846,11 @@ def run_dataset(dataset, config: CompareConfig | None = None, max_age_s: float |
     from parcel_pipeline import StageTimings, main as pipeline_main
 
     frames = _check_dataset(dataset)
+    if dataset.temporal is not None:
+        if not np.isclose(np.linalg.norm(dataset.temporal.velocity_plane_mm_s), dataset.speed_mm_s, rtol=0.05):
+            raise ValueError("Tracking calibration must agree with belt speed within 5%")
+        if max_age_s is not None:
+            raise ValueError("Passage tracking requires the full catalog. Omit --max-age.")
     out = dataset.output_dir
     clean_output_dir(out, dataset.results_root)
     started = datetime.now()
@@ -855,11 +863,13 @@ def run_dataset(dataset, config: CompareConfig | None = None, max_age_s: float |
         pipeline_args += ["--speed", str(dataset.speed_mm_s)]
     if dataset.conveyor_transform is not None:
         pipeline_args += ["--conveyor-transform", str(dataset.conveyor_transform)]
+    if dataset.temporal is not None:
+        pipeline_args.append("--track-positions")
     code = pipeline_main(pipeline_args)
     if code:
         raise RuntimeError(f"parcel_pipeline exited with code {code}")
 
-    catalog = ParcelCatalog(config, max_age_s)  # never extends an earlier run
+    catalog = ParcelCatalog(config or dataset.compare, max_age_s, temporal=dataset.temporal)
     print("\nMatching against the catalog:")
     with measured.measure("catalog_matching"):
         for file, parcels in frames_from_features(results):
@@ -887,6 +897,8 @@ def run_dataset(dataset, config: CompareConfig | None = None, max_age_s: float |
         "packages": len(catalog.parcels),
         "barcodes": len({code for parcel in catalog.parcels for code in parcel.barcodes}),
     }
+    if dataset.temporal is not None:
+        info["temporal"] = dataset.temporal.to_dict()
     if extra:
         info["pipeline_options"] = list(extra)
     if timings:
@@ -1024,7 +1036,10 @@ def main(argv=None):
             print(error, file=sys.stderr)
             return 2
         unique = list({dataset.name: dataset for dataset in selected}.values())
-        return run_datasets(unique, config, args.max_age, timings=args.timings, workers=args.workers,
+        if args.threshold is not None:
+            for dataset in unique:
+                dataset.compare.match_threshold = args.threshold
+        return run_datasets(unique, max_age_s=args.max_age, timings=args.timings, workers=args.workers,
                             image_every=args.image_every, comparisons=not args.no_comparisons,
                             extra=_forwarded_arguments(args))
     from parcel_pipeline import StageTimings

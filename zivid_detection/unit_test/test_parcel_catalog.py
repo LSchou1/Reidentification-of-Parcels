@@ -412,6 +412,30 @@ class DatasetTest(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             parse_arguments(["--input", str(self.root / "Captures-A")])
 
+    def test_live_flow_tracks_motion_with_test12_settings(self):
+        live = load_datasets()["Live-Flow"]
+        dataset = load_datasets(self.manifest)["B"]
+        dataset.compare, dataset.temporal = live.compare, live.temporal
+
+        def fake_pipeline(args):
+            self.assertIn("--track-positions", args)
+            rows = []
+            for i, length in enumerate([400, 250]):
+                obs = parcel([], length=length)
+                obs.update(timestamp=f"2026-11-27T14:34:0{i}", center_plane_mm=[0, -196 * i])
+                rows.append(json.dumps({"file": f"frame{i}.zdf", "parcels": [obs]}))
+            (dataset.output_dir / "features.jsonl").write_text("\n".join(rows))
+            return 0
+
+        with patch("parcel_pipeline.main", side_effect=fake_pipeline), redirect_stdout(io.StringIO()):
+            info = run_dataset(dataset, comparisons=False)
+        catalog = json.loads((dataset.output_dir / "parcel_catalog.json").read_text())
+        self.assertEqual(info["packages"], 1)
+        self.assertEqual(catalog["parcels"][0]["sightings"][1]["reason"], "continuous passage")
+        self.assertEqual(catalog["temporal"], info["temporal"])
+        self.assertEqual(live.compare, CompareConfig(match_threshold=0.89, universal_threshold=0.30,
+                                                    dimension_tolerance_fraction=0.10, volume_tolerance=0.12))
+
     def test_dataset_forwards_analysis_options(self):
         dataset = load_datasets(self.manifest)["B"]
         calls = []

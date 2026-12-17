@@ -506,7 +506,8 @@ class ResultWriter:
 
     def __init__(self, analyzer_factory, results_path: Path, image_dir: Path | None, debug_dir: Path | None = None,
                  catalog_path: Path | None = None, reset_catalog: bool = False, timings: StageTimings | None = None,
-                 image_every: int = 1, recorder=None):
+                 image_every: int = 1, recorder=None, track_positions=False):
+        self.track_positions = track_positions
         self.analyzer_factory = analyzer_factory  # called on the first frame, when a zivid.Application exists
         self.analyzer = None
         self.recorder = recorder  # report_figures.StepRecorder or None
@@ -532,7 +533,7 @@ class ResultWriter:
         if self.recorder is not None:
             self.recorder.begin(frame_path.stem, self.frame_count)
         with self.timings.measure("analysis"):
-            analysis = self.analyzer.analyze(frame)
+            analysis = self.analyzer.analyze(frame, track_positions=self.track_positions)
         record = {"file": str(frame_path), **analysis.to_dict()}
         self.write_record(frame_path, record, describe(analysis))
         image_dir = self.image_dir
@@ -636,7 +637,7 @@ def _init_saved_worker(empty_conveyor, color_correction, images, debug, measured
         raise
 
 
-def _analyze_saved(path, save_image=True, index=0):
+def _analyze_saved(path, save_image=True, index=0, *, track_positions=False):
     import zivid
 
     if _saved_analyzer is None:
@@ -652,7 +653,7 @@ def _analyze_saved(path, save_image=True, index=0):
             frame = zivid.Frame(path)
         with frame:
             with timings.measure("analysis"):
-                analysis = analyzer.analyze(frame)
+                analysis = analyzer.analyze(frame, track_positions=track_positions)
             for enabled, suffix, draw in [
                 (_saved_images and save_image, "_features.jpg", lambda: draw_analysis(analysis)),
                 (_saved_debug, "_candidates.jpg", lambda: draw_candidates(analysis.bgr, analysis.barcode_candidates)),
@@ -670,8 +671,9 @@ def _analyze_saved(path, save_image=True, index=0):
 
 
 def saved_frame_results(paths, workers, empty_conveyor, color_correction, images, debug, measured, image_every=1,
-                        detectors=None, report_dir=None, report_every=1):
+                        detectors=None, report_dir=None, report_every=1, track_positions=False):
     """Bound submitted work to the worker count and yield results in the original file order."""
+    analyze = partial(_analyze_saved, track_positions=track_positions)
     paths = ((path, index % image_every == 0, index) for index, path in enumerate(paths))
     with ProcessPoolExecutor(
         max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
@@ -681,14 +683,14 @@ def saved_frame_results(paths, workers, empty_conveyor, color_correction, images
         pending = deque()
         try:
             for path, save_image, index in paths:
-                pending.append(executor.submit(_analyze_saved, path, save_image, index))
+                pending.append(executor.submit(analyze, path, save_image, index))
                 if len(pending) == workers:
                     break
             while pending:
                 result = pending.popleft().result()
                 item = next(paths, None)
                 if item is not None:
-                    pending.append(executor.submit(_analyze_saved, *item))
+                    pending.append(executor.submit(analyze, *item))
                 yield result
         finally:
             for future in pending:
@@ -716,6 +718,8 @@ def parse_arguments(argv=None):
                         help="Conveyor speed in mm/s for moving-belt color correction (default: 0, no correction)")
     parser.add_argument("--conveyor-transform", type=Path,
                         help="Camera-to-conveyor transform .yml from Zivid Studio; required when --speed is not 0")
+    parser.add_argument("--track-positions", action="store_true",
+                        help="Include measured parcel centers in conveyor-plane millimeters")
     parser.add_argument("--timings", type=Path, help="Write optional stage timing statistics as JSON to this path")
     parser.add_argument("--workers", type=int, default=1,
                         help="Saved-frame worker processes (default: 1); try 2 if memory permits")
@@ -801,7 +805,7 @@ def main(argv=None):
     writer = ResultWriter(lambda: make_analyzer(args.empty_conveyor, color_correction, args.detectors), args.results,
                           None if args.no_images else args.output_dir, args.output_dir if args.debug else None,
                           args.catalog, args.reset_catalog, timings=timings, image_every=args.image_every,
-                          recorder=recorder)
+                          recorder=recorder, track_positions=args.track_positions)
 
     if args.input is None:
         try:
@@ -821,7 +825,7 @@ def main(argv=None):
                     for result in saved_frame_results(
                         paths, min(args.workers, len(paths)), args.empty_conveyor, color_correction,
                         not args.no_images, args.debug, args.timings is not None, args.image_every,
-                        args.detectors, args.report_figures, args.report_every,
+                        args.detectors, args.report_figures, args.report_every, args.track_positions,
                     ):
                         writer.write_saved(result)
             finally:
