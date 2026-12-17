@@ -7,7 +7,8 @@ Otherwise a new package is added. Two parcels in the same frame are never the sa
 
 The comparison follows the report's cascade: timestamp, decoded barcode, universal features and stickers.
 The three parcel dimensions are compared in descending order. Labels and barcodes are paired separately,
-trying a 180 degree turn of the whole sticker layout. Stickers can only raise the confidence.
+trying a 180 degree turn of the whole sticker layout and quarter turns for nearly square parcels.
+Stickers can only raise the confidence.
 
     All saved captures:  python parcel_catalog.py --input ..\data\zivid\raw\Test-Captures1 --empty-conveyor ..\data\zivid\raw\Empty-Conveyor
     Re-use an analysis:  python parcel_catalog.py --features ..\data\zivid\results\Results\features.jsonl
@@ -149,11 +150,23 @@ def _size(record, width_key):
     return None if length is None or width is None else sorted((length, width), reverse=True)
 
 
+def _nearly_square(sides):
+    return sides is not None and min(sides) > 0.85 * max(sides)
+
+
+def _label_sides(label, measured_size):
+    corners = np.asarray(label.get("corners_px"))
+    if corners.shape != (4, 2):
+        return measured_size
+    return np.linalg.norm(np.roll(corners, -1, axis=0) - corners, axis=1)
+
+
 def label_similarity(a: dict, b: dict, quarter_turns=0, config: CompareConfig | None = None, *, barcode=False):
     """Compare one label pair or one barcode pair using report sections 7.0.7, 7.0.8 and 8.4."""
     cfg = config or CompareConfig()
     width_key = "height_mm" if barcode else "width_mm"
-    parts = _dimension_similarities(_size(a, width_key), _size(b, width_key), cfg.label_size_tolerance)
+    size_a, size_b = _size(a, width_key), _size(b, width_key)
+    parts = _dimension_similarities(size_a, size_b, cfg.label_size_tolerance)
     if not barcode and a.get("paper_lab") is not None and b.get("paper_lab") is not None:
         parts["color"] = _gauss(_delta_e(a["paper_lab"], b["paper_lab"]), cfg.label_color_tolerance)
     pose_a, pose_b = a.get("on_parcel") or {}, b.get("on_parcel") or {}
@@ -168,6 +181,9 @@ def label_similarity(a: dict, b: dict, quarter_turns=0, config: CompareConfig | 
     if angle_a is not None and angle_b is not None:
         angle_delta = angle_a - (angle_b + 90 * quarter_turns)
         angle_gap_deg = abs((angle_delta + 90) % 180 - 90)
+        if not barcode and _nearly_square(_label_sides(a, size_a)) and _nearly_square(_label_sides(b, size_b)):
+            # Either edge can be the longest without changing the label's position.
+            angle_gap_deg = min(angle_gap_deg, 90 - angle_gap_deg)
         parts["angle"] = _gauss(angle_gap_deg, cfg.label_angle_tolerance_deg)
     return _weighted_score(parts, cfg.label_weights)
 
@@ -188,6 +204,14 @@ def dimensions(observation):
     return None if len(values) != 3 or any(not v for v in values) else sorted(values, reverse=True)
 
 
+def _parcel_sides(observation):
+    size = _size(observation, "width_mm")
+    if size is not None:
+        return size
+    dims = dimensions(observation)
+    return dims[:2] if dims is not None else None
+
+
 def compare_identity(a: dict, b: dict, config: CompareConfig | None = None):
     """Compare sticker geometry and appearance after the universal gate."""
     cfg = config or CompareConfig()
@@ -198,7 +222,8 @@ def compare_identity(a: dict, b: dict, config: CompareConfig | None = None):
     sticker_count = min(len(labels_a), len(labels_b)) + min(len(codes_a), len(codes_b))
     if not sticker_count:
         return result
-    for turns in (0, 2):
+    square = _nearly_square(_parcel_sides(a)) and _nearly_square(_parcel_sides(b))
+    for turns in ((0, 1, 2, 3) if square else (0, 2)):
         labels = _match_stickers(labels_a, labels_b, turns, cfg)
         codes = _match_stickers(codes_a, codes_b, turns, cfg, barcode=True)
         features = {kind: sum(pair[2] for pair in pairs) / len(pairs)

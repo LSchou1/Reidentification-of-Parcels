@@ -48,6 +48,29 @@ class CompareTest(unittest.TestCase):
         moved_score = compare_observations(a, moved)[1]["features"]["labels"]
         self.assertLess(moved_score, matched_score)
 
+    def test_quarter_turn_matches_nearly_square_parcel(self):
+        for width, expected_turn, expected_score in ((285.0, 90, 1.0), (200.0, 0, 0.0)):
+            with self.subTest(width=width):
+                a = parcel([label(80, 40)], length=300, width=width)
+                b = copy.deepcopy(a)
+                a["dimensions_mm"] = [a.pop("length_mm"), a.pop("width_mm"), a.pop("max_height_mm")]
+                u, v = a["labels"][0]["on_parcel"]["center_uv"]
+                b["labels"][0]["on_parcel"] = {"center_uv": [v, 1.0 - u], "angle_deg": -90.0}
+                _, details = compare_observations(a, b)
+                self.assertEqual(details["turn_deg"], expected_turn)
+                self.assertEqual(details["features"]["labels"], expected_score)
+
+    def test_nearly_square_label_can_switch_axes_without_moving(self):
+        for width, expected_angle_gap in ((98.0, 3), (70.0, 87)):
+            with self.subTest(width=width):
+                a = label(80, 40, angle=87)
+                b = label(80, 40, angle=0)
+                for item in (a, b):
+                    item["corners_px"] = [[0, 0], [100, 0], [100, width], [0, width]]
+                _, parts = label_similarity(a, b)
+                self.assertEqual(parts["position"], 1.0)
+                self.assertAlmostEqual(parts["angle"], np.exp(-0.5 * (expected_angle_gap / 9.48) ** 2))
+
     def test_timestamp_precedes_decoded_barcode(self):
         a = dict(parcel([]), timestamp="2026-01-01T12:00:00", barcodes=["PKG"])
         b = dict(a, timestamp="2026-01-01T12:00:09")
