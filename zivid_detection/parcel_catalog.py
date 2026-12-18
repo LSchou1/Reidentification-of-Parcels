@@ -55,6 +55,7 @@ from __future__ import annotations
 import argparse
 from contextlib import nullcontext
 import csv
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 import json
@@ -212,7 +213,8 @@ def dimensions(observation):
     """Three dimensions in descending order, regardless of which face is up."""
     values = observation.get("dimensions_mm")
     if values is None:
-        values = [observation.get(key) for key in ("length_mm", "width_mm", "max_height_mm")]
+        values = [observation.get("length_mm"), observation.get("width_mm"),
+                  observation.get("height_mm", observation.get("max_height_mm"))]
     return None if len(values) != 3 or any(not v for v in values) else sorted(values, reverse=True)
 
 
@@ -224,7 +226,7 @@ def _parcel_sides(observation):
     return dims[:2] if dims is not None else None
 
 
-def compare_identity(a: dict, b: dict, config: CompareConfig | None = None):
+def compare_identity(a: dict, b: dict, config: CompareConfig | None = None, *, all_turns=False):
     """Compare sticker geometry and appearance after the universal gate."""
     cfg = config or CompareConfig()
     labels_a, labels_b = [[item for item in p.get("labels", []) if item.get("boundary") != "barcode_only"]
@@ -234,7 +236,8 @@ def compare_identity(a: dict, b: dict, config: CompareConfig | None = None):
     sticker_count = min(len(labels_a), len(labels_b)) + min(len(codes_a), len(codes_b))
     if not sticker_count:
         return result
-    square = _nearly_square(_parcel_sides(a)) and _nearly_square(_parcel_sides(b))
+    # Passages of one near-square parcel can swap measured length/width, so temporal matching tries every turn.
+    square = all_turns or (_nearly_square(_parcel_sides(a)) and _nearly_square(_parcel_sides(b)))
     for turns in ((0, 1, 2, 3) if square else (0, 2)):
         labels = _match_stickers(labels_a, labels_b, turns, cfg)
         codes = _match_stickers(codes_a, codes_b, turns, cfg, barcode=True)
@@ -262,7 +265,7 @@ def compare_physical(a: dict, b: dict, config: CompareConfig | None = None):
     return score, active, color_delta_e
 
 
-def compare_observations(a: dict, b: dict, config: CompareConfig | None = None):
+def compare_observations(a: dict, b: dict, config: CompareConfig | None = None, *, all_turns=False):
     """Run the report's timestamp, decoded barcode, universal and sticker cascade."""
     cfg = config or CompareConfig()
     details = {"stage": "features", "physical": None, "identity": None, "features": {},
@@ -291,7 +294,7 @@ def compare_observations(a: dict, b: dict, config: CompareConfig | None = None):
         confidence = 0.0
         details["rule"] = "universal confidence below threshold"
     else:
-        identity = compare_identity(a, b, cfg)
+        identity = compare_identity(a, b, cfg, all_turns=all_turns)
         sticker_score = identity["score"] or 0.0
         boost = (1.0 - physical) * sticker_score
         confidence = physical + boost
@@ -376,6 +379,7 @@ class Sighting:
 class StoredParcel:
     id: str
     sightings: list = field(default_factory=list)
+    passages: list = field(default_factory=list)
 
     @property
     def barcodes(self):
@@ -398,7 +402,114 @@ class StoredParcel:
             item = asdict(s)
             observation = item.pop("observation")
             sightings.append({**item, "observation": observation})
-        return {"id": self.id, "seen": len(self.sightings), "summary": self.summary(), "sightings": sightings}
+        result = {"id": self.id, "seen": len(self.sightings), "summary": self.summary(), "sightings": sightings}
+        if self.passages:
+            result["passages"] = self.passages
+        return result
+
+
+def _median_available(records, key):
+    values = [record[key] for record in records
+              if record.get(key) is not None and np.isfinite(record[key]).all()]
+    return np.median(values, axis=0).tolist() if values else None
+
+
+def _circular_median(angles, period):
+    values = np.asarray(angles, dtype=float) % period
+    candidates = sorted(set(values.tolist()))
+    return min(candidates, key=lambda value: (
+        float(np.abs((values - value + period / 2) % period - period / 2).sum()), value))
+
+
+def _aggregate_stickers(observations, cfg, *, barcode=False):
+    frames = []
+    anchor = None
+    for observation in observations:
+        items = (_codes(observation) if barcode else
+                 [item for item in observation.get("labels", []) if item.get("boundary") != "barcode_only"])
+        if not items:
+            continue
+        turns = 0 if anchor is None else compare_identity(anchor, observation, cfg, all_turns=True)["turn_deg"] // 90
+        if anchor is None:
+            anchor = observation
+        aligned = deepcopy(items)
+        for item in aligned:
+            pose = item.get("on_parcel") or {}
+            if pose.get("center_uv") is not None:
+                center = np.asarray(pose["center_uv"])
+                for _ in range(turns):
+                    center = np.array([1 - center[1], center[0]])
+                pose["center_uv"] = center.tolist()
+            if pose.get("angle_deg") is not None:
+                pose["angle_deg"] = (pose["angle_deg"] + turns * 90) % 180
+        frames.append(aligned)
+    if not frames:
+        return []
+    # The tracker already proved one parcel, so its stickers are trusted to recur in every frame:
+    # one group per sticker (most common count, ties keep more), every detection assigned without a threshold.
+    counts = {}
+    for items in frames:
+        counts[len(items)] = counts.get(len(items), 0) + 1
+    count = max(counts, key=lambda n: (counts[n], n))
+    seed = next(i for i, items in enumerate(frames) if len(items) == count)
+    groups = [[item] for item in frames[seed]]
+    for i, items in enumerate(frames):
+        if i == seed:
+            continue
+        medians = [_group_median(group, barcode) for group in groups]
+        for g, j, _ in _match_stickers(medians, items, 0, cfg, barcode=barcode):
+            groups[g].append(items[j])
+    return [_group_median(group, barcode) for group in groups]
+
+
+def _group_median(group, barcode):
+    item = {}
+    width_key = "height_mm" if barcode else "width_mm"
+    sizes = [_size(record, width_key) for record in group]
+    sizes = [size for size in sizes if size is not None and np.isfinite(size).all()]
+    if sizes:
+        item["length_mm"], item[width_key] = np.median(sizes, axis=0).tolist()
+    lab = _median_available(group, "paper_lab")
+    if lab is not None and not barcode:
+        item["paper_lab"] = lab
+    poses = [record.get("on_parcel") or {} for record in group]
+    pose = {}
+    center = _median_available(poses, "center_uv")
+    if center is not None:
+        pose["center_uv"] = center
+    angles = [record["angle_deg"] for record in poses
+              if record.get("angle_deg") is not None and np.isfinite(record["angle_deg"])]
+    if angles:
+        square = not barcode and all(
+            _nearly_square(_label_sides(record, _size(record, width_key))) for record in group)
+        period = 90 if square else 180
+        pose["angle_deg"] = _circular_median(angles, period)
+    if pose:
+        item["on_parcel"] = pose
+    if barcode:
+        item["text"] = next((record["text"] for record in group if record.get("text")), None)
+    else:
+        item["barcodes"] = []
+    return item
+
+
+def aggregate_passage(observations, config=None):
+    """Available measurements only; each recurring sticker gets one group, assigned geometrically, never by list index."""
+    cfg = config or CompareConfig()
+    result = {"barcodes": sorted(set().union(*(_values(record) for record in observations)))}
+    dims = [dimensions(record) for record in observations]
+    dims = [value for value in dims if value is not None and np.isfinite(value).all()]
+    if dims:
+        result["dimensions_mm"] = np.median(dims, axis=0).tolist()
+    for key in ("volume_cm3", "color_lab"):
+        value = _median_available(observations, key)
+        if value is not None:
+            result[key] = value
+    result["labels"] = _aggregate_stickers(observations, cfg)
+    codes = _aggregate_stickers(observations, cfg, barcode=True)
+    if codes:
+        result["labels"].append({"boundary": "barcode_only", "barcodes": codes})
+    return result
 
 
 class ParcelCatalog:
@@ -432,9 +543,161 @@ class ParcelCatalog:
                 best = (confidence, details)
         return best
 
+    def replay_temporal(self, records):
+        """Track the entire ordered input, then match each completed passage to all earlier passages."""
+        if self.temporal is None:
+            raise ValueError("Completed-passage replay requires temporal settings")
+        if self.parcels:
+            raise ValueError("Temporal replay requires a fresh catalog")
+        records = list(records)
+        passages = {}
+        seen = set()
+        frames = []
+        recording = None
+        for ordinal, record in enumerate(records):
+            file = str(record["file"])
+            if _same_file_key(file) in seen:
+                continue
+            seen.add(_same_file_key(file))
+            if self.temporal.frame_interval_s is None:
+                current = record.get("run_id")
+                if current is None:
+                    series, _, number = PureWindowsPath(file).stem.rpartition("_")
+                    current = series if series and number.isdigit() else None
+                if recording is not None and current != recording:
+                    self.passage_tracker.finish()
+                    self.passage_tracker.last_timestamp = None
+                recording = current
+            tracked = self.passage_tracker.assign(record["parcels"], file, record.get("timestamp"))
+            frames.append((file, []))
+            for index, (observation, track) in enumerate(zip(record["parcels"], tracked)):
+                now = self.passage_tracker.last_timestamp
+                seconds = now.timestamp() if isinstance(now, datetime) else now.total_seconds()
+                passage = passages.setdefault(track["id"], {
+                    "id": track["id"], "recording": recording if recording is not None else self.passage_tracker.recording,
+                    "start": seconds, "end": seconds, "first_frame": ordinal, "last_frame": ordinal,
+                    "sightings": []})
+                passage.update(end=seconds, last_frame=ordinal)
+                sighting = Sighting(file, index, observation.get("timestamp"), None, "",
+                                    {**deepcopy(observation), "passage": track})
+                passage["sightings"].append(sighting)
+                frames[-1][1].append((passage["id"], sighting))
+        self.passage_tracker.finish()
+        ordered = list(passages.values())
+        for passage in ordered:
+            passage["aggregate"] = aggregate_passage(
+                [s.observation for s in passage["sightings"]], self.config)
+        assignments = {}
+        evidence = {}
+        exclusions = {i: [] for i in range(len(ordered))}
+        members = []  # passage indices per package, in assignment order
+
+        def conflict(a, b):
+            if self.temporal.frame_interval_s is None:
+                overlap = max(a["start"], b["start"]) <= min(a["end"], b["end"])
+            else:
+                overlap = (a["recording"] == b["recording"]
+                           and max(a["first_frame"], b["first_frame"]) <= min(a["last_frame"], b["last_frame"]))
+            if overlap:
+                return "overlapping passages"
+            if self.temporal.min_lap_s and abs(a["start"] - b["start"]) < self.temporal.min_lap_s:
+                return "temporal exclusion: passage before minimum lap time"
+            return None
+
+        while len(assignments) < len(ordered):
+            # A batch is every waiting passage on the belt when the next one completes; all
+            # passages that ended before a batch member started are already assigned.
+            end = min(p["last_frame"] for i, p in enumerate(ordered) if i not in assignments)
+            batch = [i for i, p in enumerate(ordered) if i not in assignments and p["first_frame"] <= end]
+            scores = np.zeros((len(batch), len(members)))
+            eligible = np.zeros(scores.shape, dtype=bool)
+            for row, i in enumerate(batch):
+                passage = ordered[i]
+                for j, owned in enumerate(members):
+                    blocked = next(((k, rule) for k in owned if (rule := conflict(passage, ordered[k]))), None)
+                    if blocked is not None:
+                        exclusions[i].append({"package": f"PKG-{j + 1:03d}", "rule": blocked[1],
+                                              "elapsed_s": passage["start"] - ordered[blocked[0]]["start"]})
+                        continue
+                    best = None
+                    for k in owned:
+                        if ordered[k]["last_frame"] >= passage["first_frame"]:
+                            continue
+                        score, details = compare_observations(passage["aggregate"], ordered[k]["aggregate"],
+                                                              self.config, all_turns=True)
+                        if best is None or score > best[0]:
+                            best = (score, details, k)
+                    if best is None:
+                        continue
+                    evidence[i, j] = best
+                    scores[row, j] = best[0]
+                    eligible[row, j] = best[0] >= self.config.match_threshold
+            if members:
+                for row, j in zip(*linear_sum_assignment(np.where(eligible, scores, 0), maximize=True)):
+                    if eligible[row, j]:
+                        assignments[batch[row]] = j
+            for i in batch:
+                if i not in assignments:
+                    assignments[i] = len(members)
+                    members.append([])
+                members[assignments[i]].append(i)
+        self.parcels = [StoredParcel(f"PKG-{j + 1:03d}") for j in range(len(members))]
+        self._next_id = len(self.parcels) + 1
+        for i, passage in enumerate(ordered):
+            j = assignments[i]
+            stored = self.parcels[j]
+            description = {key: value for key, value in passage.items() if key != "sightings"}
+            description["sighting_count"] = len(passage["sightings"])
+            stored.passages.append(deepcopy(description))
+            if i == members[j][0]:
+                compared = None
+                confidence, reason, details = None, "new package (no earlier passage matched)", {}
+            else:
+                confidence, details, k = evidence[i, j]
+                compared = ordered[k]
+                reason = details["rule"] or self._strongest(details)
+                alternatives = [(score, other) for (index, other), (score, _, _) in evidence.items()
+                                if index == i and other != j]
+                if alternatives and confidence - max(alternatives)[0] < self.config.ambiguity_margin:
+                    reason += f" (ambiguous: PKG-{max(alternatives)[1] + 1:03d} scored {max(alternatives)[0]:.2f})"
+            rejected = list(exclusions[i])
+            for other, owner in assignments.items():
+                if other != i and owner == j and conflict(passage, ordered[other]):
+                    raise RuntimeError("Conflicting passages assigned the same package")
+            # Include exclusions against later returns too, without changing the recorded evidence.
+            for (index, owner), (score, _, _) in evidence.items():
+                if index != i or score < self.config.match_threshold:
+                    continue
+                for other, assigned in assignments.items():
+                    rule = conflict(passage, ordered[other]) if other != i and assigned == owner else None
+                    if rule and not any(item["package"] == self.parcels[owner].id for item in rejected):
+                        rejected.append({"package": self.parcels[owner].id, "rule": rule,
+                                         "elapsed_s": abs(passage["start"] - ordered[other]["start"])})
+            breakdown = {"package": stored.id,
+                         "compared_with_passage": None if compared is None else compared["id"],
+                         "passage": deepcopy(description),
+                         "compared_aggregate": None if compared is None else deepcopy(compared["aggregate"]),
+                         "appearance": details.get("breakdown"), "temporal_exclusions": rejected,
+                         "assignment": "new package" if compared is None else "best earlier passage match",
+                         "candidates": [{"package": self.parcels[owner].id, "confidence": score,
+                                         "compared_with_passage": ordered[k]["id"],
+                                         "breakdown": candidate["breakdown"]}
+                                        for (index, owner), (score, candidate, k) in evidence.items() if index == i]}
+            for sighting in passage["sightings"]:
+                sighting.confidence = None if confidence is None else round(confidence, 3)
+                sighting.reason = reason
+                sighting.breakdown = deepcopy(breakdown)
+                stored.sightings.append(sighting)
+            self.passage_packages[passage["id"]] = stored.id
+        return [(file, [(self.passage_packages[key], sighting) for key, sighting in sightings])
+                for file, sightings in frames]
+
     def add_frame(self, file, observations: list[dict], diagnostics=None):
         """Add all parcels of one frame. Returns [(package id, confidence or None, reason)] per parcel."""
         from scipy.optimize import linear_sum_assignment
+
+        if self.temporal is not None:
+            raise ValueError("Temporal matching is deferred; use replay_temporal with the complete ordered input")
 
         file = str(file)
         if _same_file_key(file) in self.files:  # re-running on the same captures must not create duplicates
@@ -445,60 +708,12 @@ class ParcelCatalog:
                                    explanation="This frame is already present in the in-memory replay history.",
                                    frame=file)
             return results
-        if self.passage_tracker is not None:
-            passages = self.passage_tracker.assign(observations, file)
-            observations = [{**observation, "passage": passage}
-                            for observation, passage in zip(observations, passages)]
         self.last_temporal_exclusions = []
-        continuing_owners = {self.passage_packages[observation["passage"]["id"]]: i
-                             for i, observation in enumerate(observations)
-                             if self.temporal is not None
-                             and observation["passage"]["id"] in self.passage_packages}
         scores = np.zeros((len(observations), len(self.parcels)))
         details = {}
         for i, observation in enumerate(observations):
             for j, stored in enumerate(self.parcels):
-                if self.temporal is not None and self.temporal.frame_interval_s is not None:
-                    # An existing track owns its ID for this frame. Only new tracks need appearance scores.
-                    passage = observation["passage"]
-                    owner = self.passage_packages.get(passage["id"])
-                    if owner is not None or stored.id in continuing_owners:
-                        match = owner == stored.id and continuing_owners.get(stored.id) == i
-                        scores[i, j] = float(match)
-                        rule = "continuous passage" if match else "different active passage"
-                        details[i, j] = {"rule": rule, "breakdown": {
-                            "rule": rule, "package": stored.id, "confidence": float(match), "passage": passage}}
-                    else:
-                        scores[i, j], details[i, j] = self.compare(observation, stored)
-                    continue
                 scores[i, j], details[i, j] = self.compare(observation, stored)
-                if self.temporal is not None:
-                    passage = observation["passage"]
-                    continuing = self.passage_packages.get(passage["id"])
-                    starts = [s.observation.get("passage", {}).get("started") for s in stored.sightings]
-                    starts = [datetime.fromisoformat(stamp) for stamp in starts if stamp]
-                    if not starts:
-                        raise ValueError("Temporal matching cannot extend a catalog without passage history")
-                    elapsed = (datetime.fromisoformat(passage["started"]) - max(starts)).total_seconds()
-                    rule = None
-                    holder = continuing_owners.get(stored.id)
-                    if holder is not None and holder != i:
-                        scores[i, j] = 0.0
-                        rule = "different active passage"
-                    elif continuing is not None:
-                        scores[i, j] = 1.0 if continuing == stored.id else 0.0
-                        rule = "continuous passage" if continuing == stored.id else "different active passage"
-                    elif elapsed < self.temporal.min_lap_s:
-                        scores[i, j] = 0.0
-                        rule = "temporal exclusion: passage before minimum lap time"
-                        self.last_temporal_exclusions.append({"parcel_index": i, "package": stored.id,
-                                                              "elapsed_s": elapsed})
-                    if rule is not None:
-                        details[i, j]["rule"] = rule
-                        details[i, j]["temporal"] = {"elapsed_s": elapsed, **passage}
-                        details[i, j]["breakdown"] = {"package": stored.id, "rule": rule,
-                                                     "confidence": float(scores[i, j]),
-                                                     "appearance": details[i, j]["breakdown"]}
         matched = {}
         if scores.size:
             # Only scores above the threshold take part, so a sub-threshold pairing never costs a real match.
@@ -537,8 +752,6 @@ class ParcelCatalog:
             stored.sightings.append(Sighting(file, i, observation.get("timestamp"),
                                              None if confidence is None else round(confidence, 3), reason, observation,
                                              breakdown))
-            if self.temporal is not None:
-                self.passage_packages[observation["passage"]["id"]] = stored.id
             results.append((stored.id, confidence, reason))
         self.remove_old_parcels()
         if diagnostics is not None and diagnostics.wants("matching"):
@@ -900,10 +1113,12 @@ def run_dataset(dataset, config: CompareConfig | None = None, max_age_s: float |
     catalog = ParcelCatalog(config or dataset.compare, max_age_s, temporal=dataset.temporal)
     print("\nMatching against the catalog:")
     with measured.measure("catalog_matching"):
-        for file, parcels in frames_from_features(results):
-            print(Path(file).name)
-            for index, (package, confidence, reason) in enumerate(catalog.add_frame(file, parcels)):
-                print(f"  P{index} -> {package}: {reason}" + ("" if confidence is None else f" [{confidence:.2f}]"))
+        frames = list(frames_from_features(results))
+        if catalog.temporal is not None:
+            catalog.replay_temporal({"file": file, "parcels": parcels} for file, parcels in frames)
+        else:
+            for file, parcels in frames:
+                catalog.add_frame(file, parcels)
     with measured.measure("save_catalog"):
         catalog.save(out / "parcel_catalog.json")
     overview = catalog.write_outputs(out, timings=measured, comparisons=comparisons)
@@ -1123,13 +1338,19 @@ def main(argv=None):
         results.unlink(missing_ok=True)  # the pipeline appends; this run re-analyses every input
         pipeline_args = _pipeline_arguments(args.input, args.output_dir, args.empty_conveyor, args.timings,
                                             args.workers, args.image_every, _forwarded_arguments(args))
+        if temporal is not None and temporal.frame_interval_s is None:
+            pipeline_args.append("--track-positions")
         code = pipeline_main(pipeline_args)
         if code:
             return code
         feature_files = [results]
     print("\nMatching against the catalog:")
-    for path in feature_files:
-        for file, parcels in frames_from_features(path):
+    frames = [(file, parcels) for path in feature_files for file, parcels in frames_from_features(path)]
+    if temporal is not None:
+        with measured.measure("catalog_matching"):
+            catalog.replay_temporal({"file": file, "parcels": parcels} for file, parcels in frames)
+    else:
+        for file, parcels in frames:
             print(Path(file).name)
             add(file, parcels)
     with measured.measure("save_catalog"):

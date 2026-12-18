@@ -274,7 +274,7 @@ def _top_view(analyzer, analysis, trace, cell_mm=1.0):
         rect = cv2.minAreaRect(((points[:, :2] - origin) / cell_mm).astype(np.float32))
         cv2.polylines(canvas, [np.round(cv2.boxPoints(rect)).astype(np.int32)], True, (0, 0, 0), 2)
         if parcel.length_mm is not None:
-            text = f"P{index} {parcel.length_mm:.0f}x{parcel.width_mm:.0f}x{parcel.max_height_mm:.0f} mm"
+            text = f"P{index} {parcel.length_mm:.0f}x{parcel.width_mm:.0f}x{parcel.height_mm:.0f} mm"
             anchor = np.array(rect[0]) - [rect[1][0] / 2, 0]
             _put(canvas, text, np.maximum(anchor, 5), (255, 255, 255), 0.7)
     return _with_colorbar(canvas, 0, vmax)

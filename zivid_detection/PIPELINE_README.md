@@ -93,13 +93,33 @@ Competing associations within 10% of position tolerance are uncertain and
 competing old tracks are retired. Missing geometry or invalid timing fails
 temporal replay, rather than silently using appearance-only continuity.
 
-New passages are ineligible for an identity before the measured minimum lap
-interval from its most recent passage start. This veto precedes catalog
-assignment and decisive barcode matching; an older matching sighting cannot
-bypass it. A continued passage keeps its identity based on motion association
-(its reported confidence of 1 is a continuity decision, not measured accuracy).
-After the minimum interval, physical features/barcodes still decide. No
-arbitrary maximum lap time rejects a parcel that missed a lap or stopped.
+Temporal identity assignment is offline: track all ordered frames, close the
+final passage, then match completed passage descriptions. Median sorted physical
+dimensions, volume and Lab colour use available measurements only. Corresponding
+labels are associated one-to-one with turn-aware geometry, then their sorted
+dimensions, normalized position and Lab colour are median-aggregated. Orientation
+uses a circular median modulo 180° (90° for nearly square labels). Barcode-only
+geometry remains separate from actual labels; all distinct decoded strings remain.
+
+A completed passage is compared with every earlier completed passage of each ID;
+the best passage score is the ID score. Within a passage, tracking already shows one
+parcel, so its labels are trusted to recur: the passage keeps one group per label
+(the most common count among frames that see labels, ties keep more), and every
+detection joins its closest group by running median without a threshold; extra
+detections in a frame are dropped. Barcode regions are grouped the same way. Frames
+are aligned to the passage
+using all four 90° turns, because a near-square parcel can swap measured length and
+width. Passage-to-passage label comparison also tries all four turns. Barcodes use the existing rule per
+passage pair: shared decoded lists are decisive and disjoint nonempty lists
+reject that pair. Minimum-lap eligibility precedes barcode scoring. Passages are
+assigned in batches: each batch is every waiting passage on the belt when the
+next one completes, and one-to-one assignment maximizes eligible scores, so
+overlapping passages cannot share an ID while nonoverlapping returns can reuse
+one. Only passages that finished before a passage started are compared with it.
+New IDs are created deterministically in replay order. Every original sighting
+receives the final passage decision and evidence (including the best-matching
+earlier passage), without changing input features. No maximum lap time rejects
+stopped parcels.
 
 The report's fixed timing window applies in the ordinary catalog. Final-system baseline replay disables it, and
 calibrated passage replay uses its own measured minimum lap. The latter requires measured minimum lap, maximum continuity gap,
@@ -242,9 +262,10 @@ points in the belt plane.
 ### 3.3 Measuring a whole parcel
 
 The original functions in [features](../features) receive the parcel outline, the belt-relative
-height map and the frame intrinsics. Bounding cube uses the smallest rectangle around the outline, scaled to mm
-at the mean parcel height, and the maximum finite height. Volume uses the contour area scaled at the median
-height, multiplied by that median height.
+height map and the frame intrinsics. Length and width use the smallest rectangle around the outline, scaled to mm
+at the mean parcel height. The height saved for matching is the median of finite point heights inside the outline.
+Volume still uses the contour area scaled at the median height, multiplied by that median height.
+Replaying saved features keeps their original dimensions; reanalyse captures to obtain median height from older p99 features.
 
 The top-view footprint is used for the minimum-area filter and to locate the parcel in the conveyor plane.
 Parcels smaller than 5,000 mm² are dropped. Whole parcels are sorted top to bottom, then left to right.

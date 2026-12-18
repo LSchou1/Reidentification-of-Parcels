@@ -18,11 +18,14 @@ def parcel(x=0, y=0, lightness=100):
 
 def test_label_up_uses_frame_numbers_and_clears_only_tracks_between_runs():
     catalog = ParcelCatalog(DATASET.compare, temporal=DATASET.temporal)
-    first = catalog.add_frame("a_1.zdf", [parcel()])[0][0]
-    # The appearance differs, but the centre is exactly where the belt predicts.
-    assert catalog.add_frame("a_5.zdf", [parcel(-4, 404, 220)])[0][0] == first
-    assert catalog.add_frame("b_1.zdf", [parcel()])[0][0] == first
+    finalized = catalog.replay_temporal([
+        {"file": "a_1.zdf", "parcels": [parcel()]},
+        {"file": "a_5.zdf", "parcels": [parcel(-4, 404)]},
+        {"file": "b_1.zdf", "parcels": [parcel()]}])
+    first = finalized[0][1][0][0]
+    assert [frame[1][0][0] for frame in finalized] == [first] * 3
     assert list(catalog.passage_packages.values()) == [first, first]
+    assert not catalog.passage_tracker.tracks
 
 
 def test_label_up_checks_frame_order_box_and_scale():

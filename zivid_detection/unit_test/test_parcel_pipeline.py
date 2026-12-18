@@ -81,7 +81,8 @@ class ParcelFeatureTests(unittest.TestCase):
         from yolo_detector import YoloDetection
 
         xyz, plane = scene([(60, 65, 110, 150, 40.0)])
-        xyz[80, 85, 2] = 880  # One tall point changes the maximum, not the median.
+        xyz[72:92, 70:90, 2] = 940  # More than 1% of the parcel is 60 mm high.
+        xyz[80, 85, 2] = 880  # A tall outlier should not determine the exported height.
         bgr = np.full((300, 400, 3), (10, 30, 120), np.uint8)
         parcel_box = np.float32([[40, 50], [230, 50], [230, 180], [40, 180]])
         label_box = np.float32([[100, 90], [160, 90], [160, 130], [100, 130]])
@@ -108,9 +109,10 @@ class ParcelFeatureTests(unittest.TestCase):
         record = observation.to_dict()
         expected_volume = cv2.contourArea(observation.parcel.contour) * 0.96 ** 2 * 40 / 1000
         self.assertAlmostEqual(record["volume_cm3"], expected_volume, delta=0.05)
-        self.assertEqual(observation.parcel.max_height_mm, 120.0)
+        self.assertEqual(observation.parcel.height_mm, 40.0)
         self.assertAlmostEqual(record["dimensions_mm"][0], 149 * 0.96, delta=0.1)
-        self.assertEqual(record["dimensions_mm"][1], 120.0)
+        self.assertAlmostEqual(record["dimensions_mm"][1], 109 * 0.96, delta=0.1)
+        self.assertEqual(record["dimensions_mm"][2], 40.0)
         self.assertEqual(set(record), {
             "timestamp", "barcodes", "dimensions_mm",
             "volume_cm3", "color_lab", "image_bbox_px", "labels",
@@ -193,7 +195,7 @@ class ParcelFeatureTests(unittest.TestCase):
         np.testing.assert_array_equal(analyzer.yolo.detect.call_args.args[0], expected)
         self.assertEqual(analysis.color_correction["delay_ms"], 90.0)
         self.assertEqual(analysis.color_correction["shift_mm"], 18.0)
-        self.assertEqual(analysis.parcels[0].parcel.max_height_mm, 40.0)
+        self.assertEqual(analysis.parcels[0].parcel.height_mm, 40.0)
         sdk.decode_linear_codes.assert_called_once_with([result], None)
         code = analysis.parcels[0].labels[0].barcodes[0]
         self.assertEqual((code.source, code.text), ("zivid+yolo", "PKG-A"))

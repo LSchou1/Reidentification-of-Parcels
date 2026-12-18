@@ -32,7 +32,7 @@ def _steps(parcel: ParcelConfig, compare: CompareConfig, detectors=None):
          "features/bounding_cube/parcel_bounding_cube.py", [
             "Fit the smallest rotated rectangle around the parcel outline in cloud pixels.",
             "Convert its sides to mm with camera intrinsics and mean surface height.",
-            "Take the maximum finite height inside the outline. The three dimensions are compared in descending order.",
+            "Take the median of finite heights inside the outline. Compare the three dimensions in descending order.",
         ], f"Relative deviation per dimension, tolerance {compare.dimension_tolerance_fraction:.0%}."),
         ("Minimum-area filter (internal)", [], "parcel_features._top_view", [
             f"Project the valid points onto the conveyor plane on a {parcel.top_view_mm} mm grid.",
@@ -103,6 +103,8 @@ def feature_walkthrough(analysis, parcel_config=None, compare_config=None, detec
     lines = ["# Feature extraction walkthrough", "",
              "Part 1 lists every feature the pipeline extracts and how; part 2 shows the values measured in this frame.",
              "Stage images with the same names are in this report folder (see evidence.json).", "",
+             "Temporal matching waits for complete passages and uses median physical and associated-label evidence. "
+             "Each passage is compared with every earlier passage of an ID; the best score counts.", "",
              "## Part 1: how each feature is extracted", ""]
     for number, (name, fields, source, steps, used) in enumerate(
             _steps(parcel_config, compare_config, detectors), 1):

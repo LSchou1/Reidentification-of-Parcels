@@ -24,8 +24,14 @@ the November 27 calibration in [datasets.json](zivid_detection/datasets.json).
 Its minimum lap rule replaces the fixed timestamp gate. Other datasets retain
 their existing defaults. Each run rebuilds only its own output directory
 under `data/zivid/results/Test12-Tracking/Live-Flow/`.
-The catalog records passage decisions. The pairwise CSV scores appearance
-independently of passage assignment.
+Temporal workflows finish the entire ordered replay before assigning IDs.
+Completed passages use median physical and associated-label measurements;
+each completed passage is compared with all earlier passages of every ID and the
+best passage score counts (barcode rule per passage pair). Joint assignment forbids
+overlapping passages sharing an ID but permits eligible nonoverlapping returns.
+The catalog saves passage aggregates, intervals and final decisions for every
+sighting. The pairwise CSV scores raw appearance independently of assignment.
+Per-frame height is the median; replaying older p99 features does not remeasure it.
 
 | Module | Contents |
 | --- | --- |

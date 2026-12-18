@@ -29,7 +29,7 @@ def getBoundingCube(parcelContour, depthMap, frameForIntrinsics, distanceToConve
 
     heights = depthMap[(mask == 1) & np.isfinite(depthMap)]
     dimension3 = float(np.max(heights))
-    meanHeight = float(np.mean(heights))
+    meanHeight = float(np.median(heights))
 
     # Convert pixel dimensions to mm
     dimension1 *= (distanceToConveyorInmm-meanHeight) / matrix.fx
