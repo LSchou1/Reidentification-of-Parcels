@@ -74,11 +74,13 @@ class CompareTest(unittest.TestCase):
     def test_timestamp_precedes_decoded_barcode(self):
         a = dict(parcel([]), timestamp="2026-01-01T12:00:00", barcodes=["PKG"])
         b = dict(a, timestamp="2026-01-01T12:00:09")
-        self.assertEqual(compare_observations(a, b)[1]["stage"], "timestamp")
-        self.assertEqual(compare_observations(a, b)[0], 0.0)
+        self.assertEqual(compare_observations(a, b)[1]["stage"], "barcode")
+        cfg = CompareConfig(timestamp_gate=True)
+        self.assertEqual(compare_observations(a, b, cfg)[1]["stage"], "timestamp")
+        self.assertEqual(compare_observations(a, b, cfg)[0], 0.0)
         for timestamp in ("2026-01-01T12:00:08", "2026-01-01T12:01:40"):
             b["timestamp"] = timestamp
-            self.assertEqual(compare_observations(a, b)[0], 1.0)
+            self.assertEqual(compare_observations(a, b, cfg)[0], 1.0)
 
     def test_two_decoded_barcodes_decide_match_or_rejection(self):
         a = parcel([label(0, 0, texts=["PKG-A"])])
@@ -110,10 +112,15 @@ class CompareTest(unittest.TestCase):
         self.assertGreater(boosted, details["physical"])
         self.assertAlmostEqual(unboosted, other["physical"], places=2)
 
-    def test_black_and_dark_grey_bags_with_the_same_label_do_not_match(self):
+    def test_physical_gate_controls_when_identical_labels_can_boost_color(self):
         black = parcel([label(0, 0)], lab=(35, 128, 128))  # L* 14
         dark_grey = parcel([label(0, 0)], lab=(69, 127, 125))  # L* 27, delta-E 13.7
         confidence, details = compare_observations(black, dark_grey)
+        self.assertTrue(0.30 < details["physical"] < 0.50)
+        self.assertEqual(confidence, 1.0)
+        # With the stricter legacy gate, the same pair is rejected before label matching.
+        cfg = CompareConfig(universal_threshold=0.50)
+        confidence, details = compare_observations(black, dark_grey, cfg)
         self.assertLess(confidence, 0.5)
         self.assertEqual(details["rule"], "universal confidence below threshold")
         self.assertIsNone(details["identity"])

@@ -67,12 +67,19 @@ failed calibration prerequisite instead of being analysed.
 
 ### Label Up test 2 (FastSpeed-MainDataV2)
 
-The dataset entry in `datasets.json` contains the Label Up test 2 settings.
-Replay the original ordered frame records into a fresh output directory:
+`CompareConfig()` in `parcel_catalog.py` defaults to the test 2 weights, tolerances
+and thresholds with the timestamp gate off. Replay the original ordered frame
+records into a fresh output directory:
 
 ```sh
-python parcel_catalog.py --features features.jsonl --preset FastSpeed-MainDataV2 --output-dir label-up-test2 --no-comparisons
+python parcel_catalog.py --features features.jsonl --output-dir label-up-test2 --no-comparisons
 ```
+
+With the default manifest and no `--max-age`, replay recognises Label Up from
+the first capture path in each file (parent `Test-Captures-FastSpeed-MainDataV2`).
+For bare capture names it uses the `FastSpeed-MainDataV2` feature folder.
+If paths were renamed, pass `--preset FastSpeed-MainDataV2` explicitly.
+Other recordings do not automatically inherit this camera calibration.
 
 This uses the centre of each `image_bbox_px` and an estimated scale of 0.46734 mm/px
 for this camera setup. The frame number in each `<recording>_<number>.zdf` name

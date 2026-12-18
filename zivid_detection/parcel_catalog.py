@@ -58,7 +58,7 @@ import csv
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import sys
 from math import exp, sqrt
 
@@ -74,19 +74,19 @@ OVERVIEW_MAX_CROPS = 12  # sightings shown per package (evenly spaced, first and
 
 @dataclass
 class CompareConfig:
-    match_threshold: float = 0.90
+    match_threshold: float = 0.89
     ambiguity_margin: float = 0.05
-    universal_threshold: float = 0.5
-    timestamp_gate: bool = True
+    universal_threshold: float = 0.30
+    timestamp_gate: bool = False
     weights: dict = field(default_factory=lambda: {
         "dimension1": 1.0,
         "dimension2": 1.0,
-        "dimension3": 1.0,
-        "volume": 1.0,
+        "dimension3": 0.025,
+        "volume": 0.10,
         "color": 1.0,
     })
-    dimension_tolerance_fraction: float = 0.05
-    volume_tolerance: float = 0.05
+    dimension_tolerance_fraction: float = 0.10
+    volume_tolerance: float = 0.12
     color_tolerance: float = 10.0  # CIE76 distance in CIELAB giving a color similarity of about 0.61.
     label_weights: dict = field(default_factory=lambda: {
         "dimension1": 1.0,
@@ -995,7 +995,8 @@ See README.md for workflows and PIPELINE_README.md for detection details.""",
                         help="Catalog JSON for --input/--features (default: parcel_catalog.json in --output-dir)")
     parser.add_argument("--reset", action="store_true",
                         help="Start a fresh catalog for --input/--features instead of extending an existing one")
-    parser.add_argument("--threshold", type=float, help="Match confidence threshold (default: 0.90)")
+    parser.add_argument("--threshold", type=float,
+                        help=f"Match confidence threshold (default: {CompareConfig.match_threshold})")
     parser.add_argument("--max-age", type=float, help="Forget packages not seen for this many seconds")
     parser.add_argument("--timings", action="store_true",
                         help="Save stage statistics (dataset run_info.json, otherwise timings.json in --output-dir)")
@@ -1037,6 +1038,18 @@ See README.md for workflows and PIPELINE_README.md for detection details.""",
     return args
 
 
+def _label_up_features(path):
+    """Recognise the original camera setup even if features.jsonl was copied elsewhere."""
+    with path.open(encoding="utf-8") as stream:
+        first = next((json.loads(line) for line in stream if line.strip()), None)
+    if first is None:
+        return False
+    # Saved capture paths may use Windows separators on a different replay host.
+    folder = PureWindowsPath(first["file"]).parent.name
+    return folder.casefold() == "test-captures-fastspeed-maindatav2" or (
+        not folder and path.parent.name.casefold() == "fastspeed-maindatav2")
+
+
 def main(argv=None):
     args = parse_arguments(argv)
     preset = find_dataset(load_datasets(args.manifest), args.preset) if args.preset else None
@@ -1062,14 +1075,19 @@ def main(argv=None):
                             extra=_forwarded_arguments(args))
     from parcel_pipeline import StageTimings
 
+    temporal = preset.temporal if preset else None
+    if (args.features and not preset and args.manifest == DEFAULT_MANIFEST
+            and args.max_age is None and all(_label_up_features(path) for path in args.features)):
+        temporal = load_datasets()["FastSpeed-MainDataV2"].temporal
+        print("Label Up test 2: tracking by frame number and image centre")
     measured = StageTimings(args.timings)
     if args.catalog.exists() and not args.reset:
-        if preset:
-            raise ValueError("Replay a preset into a fresh output directory or use --reset")
+        if preset or temporal:
+            raise ValueError("Replay tracked features or a preset into a fresh output directory or use --reset")
         catalog = ParcelCatalog.load(args.catalog, config)
         print(f"Extending {args.catalog} ({len(catalog.parcels)} package(s))")
     else:
-        catalog = ParcelCatalog(config, temporal=preset.temporal if preset else None)
+        catalog = ParcelCatalog(config, temporal=temporal)
     if args.max_age is not None:
         catalog.max_age_s = args.max_age
 
