@@ -474,7 +474,7 @@ def draw_analysis(analysis: FrameAnalysis):
         x, y = contour.min(axis=0)
         text = f"P{index}"
         if parcel.length_mm is not None:
-            text += f" {parcel.length_mm:.0f}x{parcel.width_mm:.0f}x{parcel.max_height_mm:.0f}mm {parcel.volume_cm3:.0f}cm3"
+            text += f" {parcel.length_mm:.0f}x{parcel.width_mm:.0f}x{parcel.height_mm:.0f}mm {parcel.volume_cm3:.0f}cm3"
         cv2.putText(canvas, text, (int(x), max(int(y) - 12, 30)), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 0, 255), 3)
     return canvas
 
@@ -486,7 +486,7 @@ def describe(analysis: FrameAnalysis):
     for index, observation in enumerate(analysis.parcels):
         p = observation.parcel
         lines.append(
-            f"  P{index}: {p.length_mm:.0f} x {p.width_mm:.0f} mm, height {p.max_height_mm:.0f} mm, "
+            f"  P{index}: {p.length_mm:.0f} x {p.width_mm:.0f} mm, height {p.height_mm:.0f} mm, "
             f"volume {p.volume_cm3:.0f} cm3 "
             f"| barcodes {observation.barcodes or '-'} | {len(observation.labels)} label(s)"
         )

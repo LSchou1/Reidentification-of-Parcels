@@ -15,9 +15,10 @@ def measure_parcel_geometry(parcel, heights, frame, belt_distance):
 
     args = parcel.contour, heights, frame, belt_distance
     dimensions = getBoundingCube(*args)
-    parcel.max_height_mm = float(heights[parcel.mask & np.isfinite(heights)].max())
-    dimensions.remove(parcel.max_height_mm)
+    valid_heights = heights[parcel.mask & np.isfinite(heights)]
+    dimensions.remove(float(valid_heights.max()))
     parcel.length_mm, parcel.width_mm = dimensions
+    parcel.height_mm = float(np.median(valid_heights))
     parcel.volume_cm3 = float(getVolume(*args))
 
 

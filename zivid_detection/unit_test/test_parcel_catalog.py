@@ -12,8 +12,9 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from parcel_catalog import (CompareConfig, ParcelCatalog, clean_output_dir, compare_observations, find_dataset,
-                            label_similarity, list_datasets, load_datasets, main, parse_arguments, run_dataset,
+from parcel_catalog import (CompareConfig, ParcelCatalog, clean_output_dir, compare_identity, compare_observations,
+                            find_dataset,
+                            aggregate_passage, label_similarity, list_datasets, load_datasets, main, parse_arguments, run_dataset,
                             run_datasets)
 
 
@@ -35,6 +36,132 @@ def turned_180(observation):
         u, v = item["on_parcel"]["center_uv"]
         item["on_parcel"]["center_uv"] = [1.0 - u, 1.0 - v]
     return turned
+
+
+def test_passage_medians_associate_labels_and_keep_missing_evidence_missing():
+    observations = [parcel([label(80, 40, 179), label(-100, -50, 90, (60, 60))]),
+                    parcel([label(-100, -50, 0, (60, 60)), label(80, 40, 1)], length=410),
+                    parcel([label(80, 40, 0)], length=900)]
+    observations[0]["barcodes"] = ["A"]
+    observations[1]["barcodes"] = ["B", "A"]
+    observations[1]["color_lab"] = [200, 128, 128]
+    observations[2]["color_lab"] = [100, 128, 128]
+    original = copy.deepcopy(observations)
+    aggregate = aggregate_passage(observations + [{}])
+    assert aggregate["dimensions_mm"] == [410, 250, 60]
+    assert aggregate["volume_cm3"] == 6150
+    assert aggregate["color_lab"] == [150, 128, 128]
+    assert aggregate["barcodes"] == ["A", "B"]
+    assert len(aggregate["labels"]) == 2
+    assert aggregate["labels"][0]["on_parcel"]["angle_deg"] == 0
+    assert aggregate["labels"][1]["on_parcel"]["angle_deg"] == 0
+    assert aggregate["labels"][0]["on_parcel"]["center_uv"] == [0.7, 0.66]
+    assert observations == original
+    assert aggregate_passage([{}]) == {"barcodes": [], "labels": []}
+
+
+def test_passage_label_groups_follow_running_median_and_any_quarter_turn():
+    cfg = CompareConfig(match_threshold=0.9, label_size_tolerance=0.1)
+    # Each width is close to the group's median, but 108 is far from the first 100.
+    drifting = [parcel([label(0, 0, size=(150, width))]) for width in (100, 104, 104, 108)]
+    assert len(aggregate_passage(drifting, cfg)["labels"]) == 1
+
+    def frame(sides, big, small):
+        return {"dimensions_mm": [*sides, 50], "labels": [
+            {"length_mm": 157, "width_mm": 112, "on_parcel": {"center_uv": big[0], "angle_deg": big[1]}},
+            {"length_mm": 68, "width_mm": 40, "on_parcel": {"center_uv": small[0], "angle_deg": small[1]}}]}
+    # A near-square parcel whose measured length/width swap: the second frame is the first turned 90 degrees.
+    square = frame((330, 304), ([0.6, 0.6], 91), ([0.3, 0.3], 77))
+    swapped = frame((400, 330), ([0.6, 0.4], 1), ([0.3, 0.7], 167))
+    assert len(aggregate_passage([square, square, swapped, swapped], cfg)["labels"]) == 2
+    assert compare_identity(aggregate_passage([square], cfg), aggregate_passage([swapped], cfg),
+                            cfg, all_turns=True)["turn_deg"] == 90
+
+
+def test_passage_trusts_recurring_labels_one_group_per_label():
+    cfg = CompareConfig(match_threshold=0.9, label_size_tolerance=0.1)
+    small = label(-100, -50, size=(68, 40))
+    # Width noise scores well below the match threshold, yet tracking says these are the same two labels.
+    frames = [parcel([label(80, 40, size=(157, width)), small]) for width in (113, 124, 113, 124, 118)]
+    frames.append(parcel([small, label(80, 40, size=(157, 118)), label(0, 0, size=(30, 20))]))
+    groups = aggregate_passage(frames, cfg)["labels"]
+    assert sorted((g["length_mm"], g["width_mm"]) for g in groups) == [(68, 40), (157, 118)]
+
+    # Frames without labels are the majority here, but must not decide the group count.
+    missed = [parcel([]), parcel([small]), parcel([]), parcel([small]), parcel([])]
+    assert len(aggregate_passage(missed, cfg)["labels"]) == 1
+    tie = [parcel([small]), parcel([small]), parcel([small, label(80, 40)]), parcel([small, label(80, 40)])]
+    assert len(aggregate_passage(tie, cfg)["labels"]) == 2
+
+
+def test_passage_keeps_barcode_only_geometry_separate_from_real_labels():
+    codes = [{"text": text, "length_mm": length, "height_mm": 10,
+              "on_parcel": {"center_uv": [0.3, 0.6], "angle_deg": angle}}
+             for text, length, angle in (("A", 20, 179), ("B", 20.2, 1), ("A", 20.1, 0))]
+    result = aggregate_passage([{"labels": [{"boundary": "barcode_only", "barcodes": [code]}]}
+                                for code in codes])
+    assert result["barcodes"] == ["A", "B"]
+    assert len(result["labels"]) == 1
+    assert result["labels"][0]["boundary"] == "barcode_only"
+    barcode = result["labels"][0]["barcodes"][0]
+    assert barcode["length_mm"] == 20.1
+    assert barcode["on_parcel"]["angle_deg"] == 0
+
+
+def test_completed_passage_majority_and_match_through_any_earlier_passage():
+    temporal = load_datasets()["FastSpeed-MainDataV2"].temporal
+    catalog = ParcelCatalog(temporal=temporal)
+    frames = []
+    for series, colors, codes in (("a", [100, 100, 100], [["A"]] * 3),
+                                 ("b", [220, 100, 100], [["A", "B"]] * 3),
+                                 ("c", [100], [["B"]])):
+        for index, (color, values) in enumerate(zip(colors, codes), start=1):
+            frames.append({"file": f"{series}_{index}.zdf", "parcels": [{
+                "image_bbox_px": [-index, index * 101, 100, 100], "color_lab": [color, 128, 128],
+                "barcodes": values}]})
+    original = copy.deepcopy(frames)
+    finalized = catalog.replay_temporal(frames + [frames[-1]])
+    # "c" shares no barcode with the first passage, only with the second one.
+    assert [items[0][0] for _, items in finalized] == ["PKG-001"] * 7
+    first = catalog.parcels[0]
+    assert first.passages[1]["aggregate"]["color_lab"] == [100, 128, 128]
+    assert first.sightings[-1].breakdown["compared_with_passage"] == first.passages[1]["id"]
+    assert first.barcodes == ["A", "B"]
+    assert len(first.sightings) == 7
+    assert frames == original
+    assert not catalog.passage_tracker.tracks
+
+
+def test_joint_interval_assignment_allows_nonoverlapping_recurrence():
+    temporal = load_datasets()["FastSpeed-MainDataV2"].temporal
+    catalog = ParcelCatalog(temporal=temporal)
+    def obs(x, y=0, color=100):
+        return {"image_bbox_px": [x, y, 100, 100], "color_lab": [color, 128, 128]}
+    finalized = catalog.replay_temporal([
+        {"file": "a_1.zdf", "parcels": [obs(0)]},
+        {"file": "b_1.zdf", "parcels": [obs(0, color=103)]},
+        {"file": "b_2.zdf", "parcels": [obs(-1, 101, 103), obs(600)]},
+        {"file": "b_10.zdf", "parcels": []},
+        {"file": "b_11.zdf", "parcels": [obs(0)]}])
+    assert finalized[1][1][0][0] != finalized[2][1][1][0]
+    # The stronger concurrent candidate gets the original ID, not the first completed one.
+    assert finalized[2][1][1][0] == "PKG-001"
+    assert finalized[-1][1][0][0] == "PKG-001"
+    assert sum(len(p.sightings) for p in catalog.parcels) == 5
+
+
+def test_temporal_matching_never_uses_a_later_arbitrary_sighting():
+    temporal = load_datasets()["FastSpeed-MainDataV2"].temporal
+    catalog = ParcelCatalog(temporal=temporal)
+    frames = []
+    for series, lengths in (("a", [400]), ("b", [450, 400, 400]), ("c", [450])):
+        for frame, length in enumerate(lengths, start=1):
+            frames.append({"file": f"{series}_{frame}.zdf", "parcels": [{
+                **parcel([], length=length), "image_bbox_px": [-frame, frame * 101, 100, 100]}]})
+    finalized = catalog.replay_temporal(frames)
+    assert [items[0][0] for _, items in finalized] == ["PKG-001"] * 4 + ["PKG-002"]
+    assert catalog.parcels[0].passages[0]["aggregate"]["dimensions_mm"] == [400, 250, 60]
+    assert catalog.parcels[0].passages[1]["aggregate"]["dimensions_mm"] == [400, 250, 60]
 
 
 class CompareTest(unittest.TestCase):
@@ -438,7 +565,8 @@ class DatasetTest(unittest.TestCase):
             info = run_dataset(dataset, comparisons=False)
         catalog = json.loads((dataset.output_dir / "parcel_catalog.json").read_text())
         self.assertEqual(info["packages"], 1)
-        self.assertEqual(catalog["parcels"][0]["sightings"][1]["reason"], "continuous passage")
+        self.assertEqual(catalog["parcels"][0]["passages"][0]["sighting_count"], 2)
+        self.assertEqual(catalog["parcels"][0]["sightings"][1]["reason"], "new package (no earlier passage matched)")
         self.assertEqual(catalog["temporal"], info["temporal"])
         self.assertEqual(live.compare, CompareConfig(match_threshold=0.89, universal_threshold=0.30,
                                                     dimension_tolerance_fraction=0.10, volume_tolerance=0.12))

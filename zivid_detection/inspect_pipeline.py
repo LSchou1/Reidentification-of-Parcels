@@ -102,7 +102,6 @@ def _matching_event(trace, features_path, frame_path, current_analysis, settings
             records.append(record)
             if _same_file_key(record["file"]) == target:
                 target_record = record
-                break
     if target_record is None:
         raise ValueError(f"No record for {frame_path} in {features_path}")
 
@@ -113,7 +112,21 @@ def _matching_event(trace, features_path, frame_path, current_analysis, settings
     result = []
     score_evidence = None
     package_ids = []
-    for record in records:
+    if temporal is not None:
+        finalized = catalog.replay_temporal(records)
+        for file, sightings in finalized:
+            if _same_file_key(file) == target:
+                result = [{"parcel": f"P{s.parcel_index}", "package": package, "confidence": s.confidence,
+                           "reason": s.reason, "breakdown": s.breakdown} for package, s in sightings]
+        package_ids = [package.id for package in catalog.parcels]
+        scores = []
+        for match in result:
+            candidates = {item["package"]: item["confidence"] for item in match["breakdown"]["candidates"]}
+            scores.append([candidates.get(package, 0.0) for package in package_ids])
+        score_evidence = {"scores": scores, "threshold": config.match_threshold}
+    else:
+        records = records[:records.index(target_record) + 1]
+    for record in ([] if temporal is not None else records):
         if _same_file_key(record["file"]) != target:
             catalog.add_frame(record["file"], record["parcels"])
             continue
@@ -121,7 +134,8 @@ def _matching_event(trace, features_path, frame_path, current_analysis, settings
         matches = catalog.add_frame(record["file"], record["parcels"], diagnostics=trace)
         score_evidence = trace.events[-1]["details"]
         for index, (package, confidence, reason) in enumerate(matches):
-            sighting = catalog.parcels[int(package.split("-")[-1]) - 1].sightings[-1]
+            sighting = next(s for p in catalog.parcels if p.id == package for s in p.sightings
+                            if _same_file_key(s.file) == target and s.parcel_index == index)
             result.append({"parcel": f"P{index}", "package": package, "confidence": confidence,
                            "reason": reason, "breakdown": sighting.breakdown})
 
@@ -132,6 +146,8 @@ def _matching_event(trace, features_path, frame_path, current_analysis, settings
     explanation = ("Replayed from ordered saved features in a fresh in-memory catalog; no production catalog was read "
                    "or written." if matches_analysis else
                    "Saved features differ from this re-analysis; package IDs are not linked to current detections.")
+    if temporal is not None:
+        explanation += " Temporal IDs use complete passages; scores compare their aggregates with all earlier passages."
     image = _matching_image(result, score_evidence.get("scores", []), package_ids)
     trace.record("matching", "catalog_replay", image=image, status=status, explanation=explanation,
                  features_file=str(features_path), compared_frames=len(records), initial_catalog="empty",

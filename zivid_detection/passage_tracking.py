@@ -49,10 +49,10 @@ class PassageTracker:
         self.last_timestamp = None
         self.recording = None
 
-    def assign(self, observations, file=None):
+    def assign(self, observations, file=None, timestamp=None):
         if self.config.frame_interval_s is not None:
             return self._assign_image_frame(file, observations)
-        if not observations:
+        if not observations and timestamp is None:
             return []
         stamps = []
         centers = []
@@ -65,6 +65,8 @@ class PassageTracker:
             if center is None or len(center) != 2 or not np.isfinite(center).all():
                 raise ValueError("Temporal matching requires a finite center_plane_mm on every parcel")
             centers.append(np.asarray(center, dtype=float))
+        if not stamps:
+            stamps.append(datetime.fromisoformat(timestamp))
         if any(stamp != stamps[0] for stamp in stamps):
             raise ValueError("Parcels in one frame must share its capture timestamp")
         now = stamps[0]
@@ -75,6 +77,10 @@ class PassageTracker:
                 raise ValueError("Temporal frames must have strictly increasing timestamps")
         self.last_timestamp = now
         return self._associate(centers, now)
+
+    def finish(self):
+        """Close remaining tracks at end-of-input without creating observations."""
+        self.tracks.clear()
 
     def _assign_image_frame(self, file, observations):
         series, _, suffix = Path(str(file)).stem.rpartition("_")

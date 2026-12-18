@@ -110,24 +110,40 @@ def replay(records, temporal=None, config: CompareConfig | None = None):
     catalog = ParcelCatalog(config, temporal=temporal)
     decisions = []
     matching_times = []
-    for record in records:
+    if temporal is not None:
+        started = time.perf_counter()
+        finalized = catalog.replay_temporal(records)
+        matching_times.append(time.perf_counter() - started)
+    else:
+        finalized = []
+    for record in ([] if temporal is not None else records):
         started = time.perf_counter()
         matches = catalog.add_frame(record["file"], record["parcels"])
         matching_times.append(time.perf_counter() - started)
         for index, (package, confidence, reason) in enumerate(matches):
             stored = next(p for p in catalog.parcels if p.id == package)
-            sighting = stored.sightings[-1]
+            sighting = next(s for s in stored.sightings
+                            if s.file == record["file"] and s.parcel_index == index)
             decisions.append({"file": record["file"], "parcel_index": index, "package": package,
                               "timestamp": sighting.timestamp, "confidence": confidence, "reason": reason,
                               "passage": sighting.observation.get("passage"), "breakdown": sighting.breakdown,
                               "temporal_exclusions": [v for v in catalog.last_temporal_exclusions
                                                       if v["parcel_index"] == index]})
+    for file, sightings_in_frame in finalized:
+        for package, sighting in sightings_in_frame:
+            decisions.append({"file": file, "parcel_index": sighting.parcel_index, "package": package,
+                              "timestamp": sighting.timestamp, "confidence": sighting.confidence,
+                              "reason": sighting.reason, "passage": sighting.observation["passage"],
+                              "breakdown": sighting.breakdown,
+                              "temporal_exclusions": sighting.breakdown["temporal_exclusions"]})
     sightings = len(decisions)
     passages = {d["passage"]["id"] for d in decisions if d["passage"]}
     exclusions = sum(len(d["temporal_exclusions"]) for d in decisions)
     queue_delays = []
     delay = 0.0
     for i, record in enumerate(records):
+        if temporal is not None:
+            break
         if record.get("offline_analysis_s") is None:
             queue_delays = []
             break
@@ -146,6 +162,8 @@ def replay(records, temporal=None, config: CompareConfig | None = None):
                "ambiguous_matches": sum("ambiguous" in d["reason"] for d in decisions),
                "temporal_excluded_pairs": exclusions,
                "catalog_matching_latency": distribution(matching_times),
+               "matching_latency_scope": "complete offline replay" if temporal else "per frame",
+               "identity_availability": "after complete replay" if temporal else "per frame",
                "simulated_serial_queue_delay": distribution(queue_delays),
                "identification_accuracy": "not evaluated: physical identity annotations deferred"}
     return catalog, decisions, summary

@@ -32,7 +32,7 @@ class Parcel:
     area_mm2: float | None = None
     length_mm: float | None = None
     width_mm: float | None = None
-    max_height_mm: float | None = None
+    height_mm: float | None = None
     volume_cm3: float | None = None
     center_plane_mm: list | None = None  # centre of the top-view footprint rectangle in conveyor XY
     color_lab: list | None = None  # mean CIE-LAB of the parcel (OpenCV 8-bit scale, like Label.paper_lab)
@@ -53,7 +53,7 @@ class Parcel:
         def r(value):
             return None if value is None else round(float(value), 1)
 
-        dimensions = (self.length_mm, self.width_mm, self.max_height_mm)
+        dimensions = (self.length_mm, self.width_mm, self.height_mm)
         return {
             "dimensions_mm": None if None in dimensions else [r(v) for v in sorted(dimensions, reverse=True)],
             "volume_cm3": r(self.volume_cm3),
@@ -350,7 +350,7 @@ def measure_parcel(parcel: Parcel, xyz, heights, plane, config: ParcelConfig,
                            explanation="Top-view footprint used for the minimum-area filter.",
                            candidate=parcel_index, cell_mm=cell, origin_plane_mm=origin,
                            length_mm=parcel.length_mm, width_mm=parcel.width_mm,
-                           max_height_mm=parcel.max_height_mm, volume_cm3=parcel.volume_cm3)
+                           height_mm=parcel.height_mm, volume_cm3=parcel.volume_cm3)
 
 
 def _visible_area_mm2(contour, xyz, plane):

@@ -110,17 +110,21 @@ class InspectorTests(unittest.TestCase):
             rows = [{"file": str(root / "first.zdf"), "parcels": [
                 {**observation(), "timestamp": "2026-01-01T00:00:00", "center_plane_mm": [0, 0]}]},
                 {"file": str(target), "parcels": [
-                    {**observation(), "timestamp": "2026-01-01T00:00:02", "center_plane_mm": [0, 0]}]}]
+                    {**observation(), "timestamp": "2026-01-01T00:00:02", "center_plane_mm": [0, 0]}]},
+                {"file": str(root / "later.zdf"), "parcels": [
+                    {**observation(), "timestamp": "2026-01-01T00:00:02.500", "center_plane_mm": [50, 0]}]}]
             features.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
             original = json.dumps({"temporal": {"min_lap_s": 10, "max_gap_s": 1,
                                                "position_tolerance_mm": 5, "velocity_plane_mm_s": [100, 0]},
                                    "parcels": [{"id": "must-not-be-loaded"}]})
             settings.write_text(original, encoding="utf-8")
             trace = DiagnosticTrace(["matching"])
-            analysis = SimpleNamespace(parcels=[SimpleNamespace(to_dict=lambda: rows[-1]["parcels"][0])])
+            analysis = SimpleNamespace(parcels=[SimpleNamespace(to_dict=lambda: rows[1]["parcels"][0])])
             _matching_event(trace, features, target, analysis, settings)
             event = next(event for event in trace.events if event["stage"] == "catalog_replay")
             self.assertEqual(event["details"]["matches"][0]["package"], "PKG-002")
+            self.assertEqual(event["details"]["compared_frames"], 3)
+            self.assertEqual(event["details"]["matches"][0]["breakdown"]["passage"]["sighting_count"], 2)
             self.assertEqual(settings.read_text(encoding="utf-8"), original)
 
     def test_parcel_trace_records_actual_stages_without_changing_measurements(self):

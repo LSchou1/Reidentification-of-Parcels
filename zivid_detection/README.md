@@ -457,6 +457,27 @@ and old competing tracks are retired. A new passage cannot reuse a catalog
 identity before its minimum return interval, even with a shared barcode or a
 matching older sighting. After that interval, appearance/barcodes still decide;
 time never proves identity. Missing geometry fails temporal replay.
+
+All temporal callers now use a complete offline replay, not immediate frame IDs.
+Passage medians cover sorted dimensions, volume, Lab colour and geometrically
+associated label dimensions/normalized position/colour; label orientation uses
+circular medians with the existing 180° and square-label convention. Missing
+measurements are omitted. Each completed passage is compared with all earlier
+completed passages of every ID, and the best passage score counts.
+Shared decoded strings decide and disjoint nonempty lists reject per passage pair.
+Joint interval-aware assignment forbids overlapping passages sharing an ID and
+allows eligible nonoverlapping returns. Minimum-lap vetoes apply before barcodes.
+`parcel_catalog.json` saves contributing `passages`, their
+`aggregate`, intervals/counts and final per-sighting breakdowns. Raw sightings
+and overview crops remain available. Temporal catalogs cannot be extended
+without a fresh ordered replay. Untracked `add_frame` is unchanged; tracked
+Python callers use `replay_temporal(records)` and receive finalized sightings.
+The inspector reads the whole saved replay, including frames after its target.
+Final-system matching latency covers the complete replay, not online per-frame
+identity latency; a serial queue delay is not simulated for deferred matching.
+Parcel height extraction uses the finite-mask median. Saved p99 features retain
+their original heights until captures are reanalysed.
+
 Sparse detections, overlap, deformation and stops can fragment tracks; uncertain
 or newly created passages are not proof of distinct physical parcels. In
 Live-Flow, 17 of 148 passages start mid-view: a parcel hidden under or merged
