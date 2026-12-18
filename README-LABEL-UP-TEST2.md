@@ -36,27 +36,33 @@ python3.12 -m venv .venv
 .venv/bin/python zivid_detection/parcel_catalog.py --features "data/zivid/features/FastSpeed-MainDataV2/features.jsonl" --preset FastSpeed-MainDataV2 --output-dir "data/zivid/results/Label-Up-Test2-Replay" --no-comparisons
 ```
 
-Use a fresh output directory for each replay because an existing catalog can
-be reused. The named preset selects the Label Up tracker defined directly in
+Use a fresh output directory for each replay (or pass `--reset` to replace
+the previous catalog). The named preset selects the Label Up tracker defined directly in
 [`parcel_catalog.py`](zivid_detection/parcel_catalog.py). The `--no-comparisons`
 flag skips the pairwise CSV. PNGs are only needed for overview crops.
 
 `CompareConfig` applies a match threshold of 0.89, a physical threshold of
 0.30 and an ambiguity margin of 0.05. The physical weights are 1.0, 1.0 and
 0.025 for the three dimensions, 0.10 for volume and 1.0 for color. The dimension
-tolerance is 10% and the volume tolerance is 12%. The 90° correction applies
-to nearly square packages. `LABEL_UP_TRACKING` predicts the position from
+tolerance is 10% and the volume tolerance is 12%. Passage label alignment and
+comparison try all four quarter turns. `LABEL_UP_TRACKING` predicts the position from
 the frame number and box center. Tracking uses a 90 mm radius and a 4 s gap
 limit, with no timestamp gate or minimum lap time. A new recording clears
-the active tracks and keeps the catalog. Each passage keeps the parcel ID
-assigned at its first observation.
+the active tracks and keeps earlier passages eligible for matching. A passage's
+ID is assigned after tracking, using its median features and its best match
+against any earlier eligible passage. All observations in the passage get that ID.
+Saved features keep their extracted dimensions; reanalyse the captures to use
+median height for both the height feature and the footprint scale.
 
 ## 3. Verify the result
 
-The replay should produce **99 catalog IDs** and **288 tracked passages** from
-**2,964 observations**. These counts describe the replay output. The catalog
-IDs are the system's predictions. Run the following Python block from the
-repository root to verify each observation-to-ID assignment against Test 2.
+The original first-observation matcher at
+[revision `2a8792b`](https://github.com/LSchou1/Reidentification-of-Parcels/tree/2a8792b1a4800eb48df3388d0cc38a9b98ee4af6)
+produced **99 catalog IDs** and **288 tracked passages** from
+**2,964 observations**. These IDs are predictions, not ground truth. The current
+completed-passage matcher can produce different IDs from the same input.
+For the historical checksum only, run the replay on that revision with the
+original features and verify its output from the repository root:
 
 ```python
 import hashlib

@@ -31,7 +31,8 @@ best passage score counts (barcode rule per passage pair). Joint assignment forb
 overlapping passages sharing an ID but permits eligible nonoverlapping returns.
 The catalog saves passage aggregates, intervals and final decisions for every
 sighting. The pairwise CSV scores raw appearance independently of assignment.
-Per-frame height is the median; replaying older p99 features does not remeasure it.
+Per-frame height is the median and is also used to scale the footprint dimensions.
+Replaying saved features does not remeasure any dimensions.
 
 | Module | Contents |
 | --- | --- |

@@ -475,8 +475,8 @@ Python callers use `replay_temporal(records)` and receive finalized sightings.
 The inspector reads the whole saved replay, including frames after its target.
 Final-system matching latency covers the complete replay, not online per-frame
 identity latency; a serial queue delay is not simulated for deferred matching.
-Parcel height extraction uses the finite-mask median. Saved p99 features retain
-their original heights until captures are reanalysed.
+Parcel height extraction and length/width scaling use the finite-mask median.
+Saved features retain their original dimensions until captures are reanalysed.
 
 Sparse detections, overlap, deformation and stops can fragment tracks; uncertain
 or newly created passages are not proof of distinct physical parcels. In
