@@ -65,6 +65,29 @@ failed calibration prerequisite instead of being analysed.
 `_01`, `_02`, … pages), `features.jsonl`, annotated `*_features.jpg`, `run_info.json` and, unless skipped,
 `comparisons.csv`.
 
+### Label Up test 2 (FastSpeed-MainDataV2)
+
+The dataset entry in `datasets.json` contains the Label Up test 2 settings.
+Replay the original ordered frame records into a fresh output directory:
+
+```sh
+python parcel_catalog.py --features features.jsonl --preset FastSpeed-MainDataV2 --output-dir label-up-test2 --no-comparisons
+```
+
+This uses the centre of each `image_bbox_px` and an estimated scale of 0.46734 mm/px
+for this camera setup. The frame number in each `<recording>_<number>.zdf` name
+advances the prediction by (-1, 101) px per frame, even across skipped numbers.
+Acquisition timestamps and minimum lap times do not gate matches. The 90 mm radius
+and 4 s gap limit apply within a recording. A new recording clears tracks and
+keeps the catalog. Each track keeps the ID selected at its first observation.
+The physical weights in dimension order are 1, 1, 0.025, with volume 0.10
+and color 1. The physical gate is 0.30 and the match threshold is 0.89.
+
+The reference replay gave 288 tracks and 99 catalog IDs from 2,964 observations
+in 707 frames. These are consistency checks, not a count of verified parcels.
+Original PNG files are only needed for overview crops. Calibrated Live-Flow
+tracking uses its own settings.
+
 ## 2. Add a new dataset
 
 1. Record the frames: `python capture_sequence.py --count 0 --interval 0.5 --save-workers 4 --settings configs\Fast-Optimized-Defaults.yml --output-dir ..\data\zivid\raw\Test-Captures-MyData`

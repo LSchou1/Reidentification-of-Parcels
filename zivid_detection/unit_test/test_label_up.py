@@ -1,0 +1,51 @@
+import json
+from dataclasses import replace
+
+import pytest
+
+from parcel_catalog import ParcelCatalog, load_datasets, main
+from passage_tracking import PassageTracker
+
+
+DATASET = load_datasets()["FastSpeed-MainDataV2"]
+
+
+def parcel(x=0, y=0, lightness=100):
+    return {"image_bbox_px": [x, y, 100, 100], "color_lab": [lightness, 128, 128]}
+
+
+def test_label_up_uses_frame_numbers_and_clears_only_tracks_between_runs():
+    catalog = ParcelCatalog(DATASET.compare, temporal=DATASET.temporal)
+    first = catalog.add_frame("a_1.zdf", [parcel()])[0][0]
+    # The appearance differs, but the centre is exactly where the belt predicts.
+    assert catalog.add_frame("a_5.zdf", [parcel(-4, 404, 220)])[0][0] == first
+    assert catalog.add_frame("b_1.zdf", [parcel()])[0][0] == first
+    assert list(catalog.passage_packages.values()) == [first, first]
+
+
+def test_label_up_checks_frame_order_box_and_scale():
+    tracker = PassageTracker(DATASET.temporal)
+    tracker.assign([parcel()], "a_2.zdf")
+    with pytest.raises(ValueError, match="increase"):
+        tracker.assign([parcel()], "a_1.zdf")
+    with pytest.raises(ValueError, match="image_bbox_px"):
+        tracker.assign([{}], "a_3.zdf")
+    with pytest.raises(ValueError, match="image_mm_per_px"):
+        replace(DATASET.temporal, image_mm_per_px=0)
+
+
+def test_label_up_replay_preset(tmp_path):
+    features = tmp_path / "features.jsonl"
+    rows = [{"file": "a_1.zdf", "parcels": [parcel()]},
+            {"file": "a_2.zdf", "parcels": [parcel(-1, 101, 240), parcel(600, 0)]}]
+    features.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert main(["--features", str(features), "--preset", DATASET.name, "--no-comparisons",
+                 "--output-dir", str(tmp_path)]) == 0
+    data = json.loads((tmp_path / "parcel_catalog.json").read_text())
+    assert data["config"]["weights"] == dict(dimension1=1, dimension2=1, dimension3=0.025,
+                                              volume=0.1, color=1)
+    assert not data["config"]["timestamp_gate"]
+    assert data["config"]["match_threshold"] == 0.89
+    assert data["config"]["universal_threshold"] == 0.30
+    assert data["temporal"]["position_tolerance_mm"] == 90
+    assert [len(p["sightings"]) for p in data["parcels"]] == [2, 1]

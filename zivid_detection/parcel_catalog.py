@@ -434,7 +434,7 @@ class ParcelCatalog:
                                    frame=file)
             return results
         if self.passage_tracker is not None:
-            passages = self.passage_tracker.assign(observations)
+            passages = self.passage_tracker.assign(observations, file)
             observations = [{**observation, "passage": passage}
                             for observation, passage in zip(observations, passages)]
         self.last_temporal_exclusions = []
@@ -446,6 +446,19 @@ class ParcelCatalog:
         details = {}
         for i, observation in enumerate(observations):
             for j, stored in enumerate(self.parcels):
+                if self.temporal is not None and self.temporal.frame_interval_s is not None:
+                    # An existing track owns its ID for this frame. Only new tracks need appearance scores.
+                    passage = observation["passage"]
+                    owner = self.passage_packages.get(passage["id"])
+                    if owner is not None or stored.id in continuing_owners:
+                        match = owner == stored.id and continuing_owners.get(stored.id) == i
+                        scores[i, j] = float(match)
+                        rule = "continuous passage" if match else "different active passage"
+                        details[i, j] = {"rule": rule, "breakdown": {
+                            "rule": rule, "package": stored.id, "confidence": float(match), "passage": passage}}
+                    else:
+                        scores[i, j], details[i, j] = self.compare(observation, stored)
+                    continue
                 scores[i, j], details[i, j] = self.compare(observation, stored)
                 if self.temporal is not None:
                     passage = observation["passage"]
@@ -863,7 +876,7 @@ def run_dataset(dataset, config: CompareConfig | None = None, max_age_s: float |
         pipeline_args += ["--speed", str(dataset.speed_mm_s)]
     if dataset.conveyor_transform is not None:
         pipeline_args += ["--conveyor-transform", str(dataset.conveyor_transform)]
-    if dataset.temporal is not None:
+    if dataset.temporal is not None and dataset.temporal.frame_interval_s is None:
         pipeline_args.append("--track-positions")
     code = pipeline_main(pipeline_args)
     if code:
@@ -969,6 +982,8 @@ See README.md for workflows and PIPELINE_README.md for detection details.""",
                              "delete and rebuild each dataset's results folder")
     source.add_argument("--all", action="store_true", help="Run every dataset in the manifest, one after another")
     source.add_argument("--list-datasets", action="store_true", help="Show the datasets in the manifest")
+    parser.add_argument("--preset", metavar="NAME",
+                        help="Use a manifest dataset's matching and tracking settings with --features")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST,
                         help="Dataset manifest (default: datasets.json beside this script)")
     parser.add_argument("--empty-conveyor", type=Path,
@@ -1015,6 +1030,8 @@ See README.md for workflows and PIPELINE_README.md for detection details.""",
         parser.error("--input requires --empty-conveyor (an empty-belt capture from the same camera placement)")
     if args.workers != 1 and (args.features or args.list_datasets):
         parser.error("--workers requires --input, --dataset or --all")
+    if args.preset and (not args.features or args.max_age is not None):
+        parser.error("--preset requires --features and a full catalog without --max-age")
     if args.catalog is None:
         args.catalog = args.output_dir / "parcel_catalog.json"
     return args
@@ -1022,7 +1039,8 @@ See README.md for workflows and PIPELINE_README.md for detection details.""",
 
 def main(argv=None):
     args = parse_arguments(argv)
-    config = CompareConfig()
+    preset = find_dataset(load_datasets(args.manifest), args.preset) if args.preset else None
+    config = preset.compare if preset else CompareConfig()
     if args.threshold is not None:
         config.match_threshold = args.threshold
     if args.dataset or args.all or args.list_datasets:
@@ -1046,10 +1064,12 @@ def main(argv=None):
 
     measured = StageTimings(args.timings)
     if args.catalog.exists() and not args.reset:
+        if preset:
+            raise ValueError("Replay a preset into a fresh output directory or use --reset")
         catalog = ParcelCatalog.load(args.catalog, config)
         print(f"Extending {args.catalog} ({len(catalog.parcels)} package(s))")
     else:
-        catalog = ParcelCatalog(config)
+        catalog = ParcelCatalog(config, temporal=preset.temporal if preset else None)
     if args.max_age is not None:
         catalog.max_age_s = args.max_age
 

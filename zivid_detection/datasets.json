@@ -36,7 +36,49 @@
       "conveyor_transform": "configs\\ConveyorTransform.yml",
       "empty_conveyor": "..\\data\\zivid\\raw\\Test-Captures-FastSpeed-EmptyConveyor"
     },
-    "FastSpeed-MainDataV2": {"input": "..\\data\\zivid\\raw\\Test-Captures-FastSpeed-MainDataV2", "speed_mm_s": 200},
+    "FastSpeed-MainDataV2": {
+      "input": "../data/zivid/raw/Test-Captures-FastSpeed-MainDataV2",
+      "speed_mm_s": 200,
+      "results_root": "../data/zivid/results/Label-Up-Test2",
+      "compare": {
+        "match_threshold": 0.89,
+        "ambiguity_margin": 0.05,
+        "universal_threshold": 0.3,
+        "timestamp_gate": false,
+        "weights": {
+          "dimension1": 1.0,
+          "dimension2": 1.0,
+          "dimension3": 0.025,
+          "volume": 0.1,
+          "color": 1.0
+        },
+        "dimension_tolerance_fraction": 0.1,
+        "volume_tolerance": 0.12,
+        "color_tolerance": 10.0,
+        "label_weights": {
+          "dimension1": 1.0,
+          "dimension2": 1.0,
+          "position": 1.0,
+          "angle": 1.0,
+          "color": 1.0
+        },
+        "label_size_tolerance": 0.1,
+        "label_position_tolerance": 0.0972,
+        "label_angle_tolerance_deg": 9.48,
+        "label_color_tolerance": 10.0
+      },
+      "temporal": {
+        "min_lap_s": 0.0,
+        "max_gap_s": 4.0,
+        "position_tolerance_mm": 90.0,
+        "velocity_plane_mm_s": [
+          -1.9801009679225972,
+          199.9901977601823
+        ],
+        "frame_interval_s": 0.23601776745498587,
+        "image_mm_per_px": 0.46733900978454795
+      }
+    },
     "LabelsDown": {"input": "..\\data\\zivid\\raw\\Test-Captures-LabelsDown", "speed_mm_s": 200},
     "Overlap": {"input": "..\\data\\zivid\\raw\\Test-Captures-Overlap", "speed_mm_s": 200}
   }
