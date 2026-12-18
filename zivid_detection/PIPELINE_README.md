@@ -263,9 +263,9 @@ points in the belt plane.
 
 The original functions in [features](../features) receive the parcel outline, the belt-relative
 height map and the frame intrinsics. Length and width use the smallest rectangle around the outline, scaled to mm
-at the mean parcel height. The height saved for matching is the median of finite point heights inside the outline.
+at the median parcel height. The height saved for matching is the median of finite point heights inside the outline.
 Volume still uses the contour area scaled at the median height, multiplied by that median height.
-Replaying saved features keeps their original dimensions; reanalyse captures to obtain median height from older p99 features.
+Replaying saved features keeps their original dimensions; reanalyse captures to apply the updated measurement.
 
 The top-view footprint is used for the minimum-area filter and to locate the parcel in the conveyor plane.
 Parcels smaller than 5,000 mm² are dropped. Whole parcels are sorted top to bottom, then left to right.
