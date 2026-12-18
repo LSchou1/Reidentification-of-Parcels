@@ -4,6 +4,11 @@ Shared repository for the bachelor project on re-identifying parcels in a
 CEP bulk flow. Each part of the project lives in its own module folder so the
 team can develop them independently.
 
+## Label Up Test 2
+
+See the [replay guide](README-LABEL-UP-TEST2.md) for the input file,
+run command and reference result.
+
 ## Test 12 with Live-Flow passage tracking
 
 Run from the repository root with the original Live-Flow captures and the
