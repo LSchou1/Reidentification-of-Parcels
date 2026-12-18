@@ -101,6 +101,18 @@ class CompareConfig:
     label_color_tolerance: float = 10.0  # CIE76 distance in CIELAB giving a color similarity of about 0.61.
 
 
+LABEL_UP_NAME = "FastSpeed-MainDataV2"
+LABEL_UP_FOLDER = f"Test-Captures-{LABEL_UP_NAME}"
+LABEL_UP_TRACKING = TemporalConfig(
+    min_lap_s=0.0,
+    max_gap_s=4.0,
+    position_tolerance_mm=90.0,
+    velocity_plane_mm_s=(-1.9801009679225972, 199.9901977601823),
+    frame_interval_s=0.23601776745498587,
+    image_mm_per_px=0.46733900978454795,
+)
+
+
 def _gauss(difference, tolerance):
     return exp(-0.5 * (difference / tolerance) ** 2)
 
@@ -777,10 +789,13 @@ def load_datasets(manifest=DEFAULT_MANIFEST):
             raise ValueError(f"Dataset {name!r} in {manifest} has no 'input' folder")
         root = path(merged.get("results_root", "Results-Catalog"))
         speed = merged.get("speed_mm_s", 0)
+        temporal = TemporalConfig(**merged["temporal"]) if merged.get("temporal") else None
+        if temporal is None and manifest.resolve() == DEFAULT_MANIFEST and name == LABEL_UP_NAME:
+            temporal = LABEL_UP_TRACKING
         datasets[name] = Dataset(name, path(merged["input"]), None if speed is None else float(speed),
                                  path(merged.get("empty_conveyor")), path(merged.get("conveyor_transform")),
                                  root / name, root, CompareConfig(**merged.get("compare", {})),
-                                 TemporalConfig(**merged["temporal"]) if merged.get("temporal") else None)
+                                 temporal)
     return datasets
 
 
@@ -1046,13 +1061,15 @@ def _label_up_features(path):
         return False
     # Saved capture paths may use Windows separators on a different replay host.
     folder = PureWindowsPath(first["file"]).parent.name
-    return folder.casefold() == "test-captures-fastspeed-maindatav2" or (
-        not folder and path.parent.name.casefold() == "fastspeed-maindatav2")
+    return folder.casefold() == LABEL_UP_FOLDER.casefold() or (
+        not folder and path.parent.name.casefold() == LABEL_UP_NAME.casefold())
 
 
 def main(argv=None):
     args = parse_arguments(argv)
-    preset = find_dataset(load_datasets(args.manifest), args.preset) if args.preset else None
+    label_up_preset = args.manifest == DEFAULT_MANIFEST and (args.preset or "").casefold() in (
+        LABEL_UP_NAME.casefold(), LABEL_UP_FOLDER.casefold())
+    preset = find_dataset(load_datasets(args.manifest), args.preset) if args.preset and not label_up_preset else None
     config = preset.compare if preset else CompareConfig()
     if args.threshold is not None:
         config.match_threshold = args.threshold
@@ -1076,9 +1093,9 @@ def main(argv=None):
     from parcel_pipeline import StageTimings
 
     temporal = preset.temporal if preset else None
-    if (args.features and not preset and args.manifest == DEFAULT_MANIFEST
-            and args.max_age is None and all(_label_up_features(path) for path in args.features)):
-        temporal = load_datasets()["FastSpeed-MainDataV2"].temporal
+    if label_up_preset or (args.features and not args.preset and args.manifest == DEFAULT_MANIFEST
+                           and args.max_age is None and all(_label_up_features(path) for path in args.features)):
+        temporal = LABEL_UP_TRACKING
         print("Label Up test 2: tracking by frame number and image centre")
     measured = StageTimings(args.timings)
     if args.catalog.exists() and not args.reset:

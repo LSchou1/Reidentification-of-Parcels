@@ -75,8 +75,9 @@ records into a fresh output directory:
 python parcel_catalog.py --features features.jsonl --output-dir label-up-test2 --no-comparisons
 ```
 
-With the default manifest and no `--max-age`, replay recognises Label Up from
-the first capture path in each file (parent `Test-Captures-FastSpeed-MainDataV2`).
+`LABEL_UP_TRACKING` in `parcel_catalog.py` holds the tracking settings. This
+replay needs no `datasets.json`. Without `--max-age`, the script recognises
+Label Up from the first capture path in each file (parent `Test-Captures-FastSpeed-MainDataV2`).
 For bare capture names it uses the `FastSpeed-MainDataV2` feature folder.
 If paths were renamed, pass `--preset FastSpeed-MainDataV2` explicitly.
 Other recordings do not automatically inherit this camera calibration.

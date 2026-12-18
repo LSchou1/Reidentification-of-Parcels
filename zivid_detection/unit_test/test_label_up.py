@@ -3,6 +3,8 @@ from dataclasses import replace
 
 import pytest
 
+import parcel_catalog
+
 from parcel_catalog import CompareConfig, ParcelCatalog, load_datasets, main
 from passage_tracking import PassageTracker
 
@@ -35,7 +37,11 @@ def test_label_up_checks_frame_order_box_and_scale():
 
 
 @pytest.mark.parametrize("preset", [True, False])
-def test_label_up_replay_with_and_without_preset(tmp_path, preset):
+def test_label_up_replay_with_and_without_preset(tmp_path, preset, monkeypatch):
+    def manifest_not_needed(*args, **kwargs):
+        pytest.fail("Label Up replay should not read a dataset manifest")
+
+    monkeypatch.setattr(parcel_catalog, "load_datasets", manifest_not_needed)
     assert CompareConfig() == DATASET.compare
     features = tmp_path / "features.jsonl"
     rows = [{"file": "a_1.zdf", "parcels": [parcel()]},
