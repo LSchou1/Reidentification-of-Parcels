@@ -1,17 +1,4 @@
-"""Find parcels in the height map and extract simple re-identification features.
-
-Fixed version of the "simple features" draft:
-  * Segmentation thresholds the height above the conveyor (in mm, float) and runs ``findContours`` directly
-    on the cleaned binary mask (no Canny, so outlines are closed and filled).
-  * Footprint area (only for the minimum-area filter), length/width and volume are measured in millimetres
-    in a top view of the belt
-    (3D points projected onto the conveyor plane), so they do not depend on parcel height or position.
-  * Anything already present on the empty belt (guards, rails) is masked out. Objects cut off by the top or
-    bottom field-of-view edge (parcels entering/leaving along the belt) are not parcels; they can be returned
-    as ``PartialParcel``. Touching only the left/right view edge does not make a parcel partial.
-
-All masks/contours here are in point-cloud resolution (see ``PixelMapping`` for the mapping to 2D pixels).
-"""
+"""Find parcel outlines in a belt-relative height map and measure whole parcels."""
 
 from __future__ import annotations
 
@@ -21,13 +8,7 @@ import cv2
 import numpy as np
 
 import _feature_path
-from features.parcel_area import _visible_area_mm2, get_parcel_area, measure_parcel_area
-from features.parcel_color import mean_lab
-from features.parcel_dimensions import measure_parcel_dimensions
-from features.parcel_height import measure_parcel_height
-from features.parcel_orientation import measure_parcel_orientation
-from features.parcel_position import measure_footprint_center
-from features.parcel_volume import measure_parcel_volume
+from report_features import measure_parcel_geometry
 
 
 @dataclass
@@ -48,15 +29,15 @@ class ParcelConfig:
 class Parcel:
     contour: np.ndarray = field(repr=False)  # (N, 1, 2) in point-cloud pixels (x, y)
     mask: np.ndarray = field(repr=False)  # bool, point-cloud resolution
-    area_px: float = 0.0
     area_mm2: float | None = None
     length_mm: float | None = None
     width_mm: float | None = None
-    orientation_deg: float | None = None  # long axis in conveyor XY
-    max_height_mm: float | None = None  # robust (99th percentile) height above the belt
-    volume_cm3: float | None = None  # top-view footprint x height (assumes solid below the visible top)
+    height_mm: float | None = None
+    volume_cm3: float | None = None
     center_plane_mm: list | None = None  # centre of the top-view footprint rectangle in conveyor XY
     color_lab: list | None = None  # mean CIE-LAB of the parcel (OpenCV 8-bit scale, like Label.paper_lab)
+
+    region_index: int | None = field(default=None, repr=False)
 
     @property
     def center_px(self):
@@ -69,19 +50,13 @@ class Parcel:
         return 0 <= row < self.mask.shape[0] and 0 <= column < self.mask.shape[1] and bool(self.mask[row, column])
 
     def to_dict(self):
-        def r(value, digits=1):
-            return None if value is None else round(float(value), digits)
+        def r(value):
+            return None if value is None else round(float(value), 1)
 
+        dimensions = (self.length_mm, self.width_mm, self.height_mm)
         return {
-            "center_px": [round(float(v), 1) for v in self.center_px],
-            "area_px": r(self.area_px, 0),
-            "length_mm": r(self.length_mm),
-            "width_mm": r(self.width_mm),
-            "orientation_deg": r(self.orientation_deg),
-            "max_height_mm": r(self.max_height_mm),
-            "volume_cm3": r(self.volume_cm3, 0),
-            "center_plane_mm": None if self.center_plane_mm is None else [r(v) for v in self.center_plane_mm],
-            "bbox_px": [int(v) for v in cv2.boundingRect(self.contour)],
+            "dimensions_mm": None if None in dimensions else [r(v) for v in sorted(dimensions, reverse=True)],
+            "volume_cm3": r(self.volume_cm3),
             "color_lab": None if self.color_lab is None else [r(v) for v in self.color_lab],
         }
 
@@ -213,7 +188,7 @@ def get_parcel_contours(height_map, config: ParcelConfig | None = None, ignore_m
 
 
 def get_region_contours(height_map, regions, config: ParcelConfig | None = None, ignore_mask=None, partial=None,
-                        diagnostics=None, dilation_radius_px=(0, 0)):
+                        diagnostics=None, dilation_radius_px=(0, 0), region_indices=None):
     """Like ``get_parcel_contours``, but one parcel per region (e.g. a YOLO parcel box) instead of per blob.
 
     ``regions`` are bool masks in point-cloud resolution, most confident first. Each keeps only the cleaned
@@ -280,6 +255,8 @@ def get_region_contours(height_map, regions, config: ParcelConfig | None = None,
         sides = clipped_sides(contour, edge, config.fov_margin_px, profiles) if config.ignore_border_touching else []
         if not set(sides) & set(config.partial_sides):
             result.append(contour)
+            if region_indices is not None:
+                region_indices.append(index)
         elif partial is not None:
             partial.append((contour, sides))
     return result
@@ -334,20 +311,18 @@ def empty_belt_mismatch(heights, empty_shape, below_mm=15.0, max_below_fraction=
 
 
 def _top_view(points_plane, cell_mm, close_px=3):
-    """Rasterize plane coordinates (N, 3) into a top-view grid; returns (mask, max height per cell, origin)."""
+    """Rasterize plane coordinates (N, 3) into a top-view grid; returns the occupied cells and grid origin."""
     origin = points_plane[:, :2].min(axis=0) - 2 * cell_mm
     cells = np.floor((points_plane[:, :2] - origin) / cell_mm).astype(np.int64)
     shape = (int(cells[:, 1].max()) + 3, int(cells[:, 0].max()) + 3)
-    heights = np.zeros(shape, np.float32)
-    np.maximum.at(heights, (cells[:, 1], cells[:, 0]), points_plane[:, 2].astype(np.float32))
-    hit = (heights > 0).astype(np.uint8)
+    hit = np.zeros(shape, np.uint8)
+    hit[cells[:, 1], cells[:, 0]] = 1
     hit = cv2.morphologyEx(hit, cv2.MORPH_CLOSE, np.ones((close_px, close_px), np.uint8))
-    return hit, heights, origin
+    return hit, origin
 
 
-def measure_parcel(parcel: Parcel, xyz, heights, plane, color_img=None, config: ParcelConfig | None = None,
-                   color_lab=None, diagnostics=None, parcel_index=None):
-    config = config or ParcelConfig()
+def measure_parcel(parcel: Parcel, xyz, heights, plane, config: ParcelConfig,
+                   diagnostics=None, parcel_index=None, frame=None, *, track_positions=False):
     inside = parcel.mask & np.isfinite(heights) & (heights > config.min_height_mm)
     if inside.sum() < 10:
         if diagnostics is not None and diagnostics.wants("parcels"):
@@ -355,36 +330,37 @@ def measure_parcel(parcel: Parcel, xyz, heights, plane, color_img=None, config: 
                                explanation="Fewer than 10 valid above-threshold 3D points; measurements unavailable.",
                                candidate=parcel_index, valid_points=int(inside.sum()))
         return
-    parcel_heights = heights[inside]
-    measure_parcel_height(parcel, parcel_heights)
-
     cell = config.top_view_mm
-    hit, cell_heights, origin = _top_view(plane.to_plane_coords(xyz[inside]), cell)
+    hit, origin = _top_view(plane.to_plane_coords(xyz[inside]), cell)
     contours, _ = cv2.findContours(hit, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     outline = max(contours, key=cv2.contourArea)
     footprint = np.zeros_like(hit)
     cv2.drawContours(footprint, [outline], -1, 1, -1)
-    measure_parcel_area(parcel, footprint, cell)
-    rect = cv2.minAreaRect(outline)
-    measure_parcel_dimensions(parcel, rect, cell)
-    measure_parcel_orientation(parcel, rect)
-    measure_footprint_center(parcel, origin, rect, cell)
+    parcel.area_mm2 = float(footprint.sum() * cell * cell)
+    if track_positions:
+        center, _, _ = cv2.minAreaRect(outline)
+        parcel.center_plane_mm = (origin + (np.asarray(center) + 0.5) * cell).tolist()
+    if frame is not None and parcel.area_mm2 >= config.min_area_mm2:
+        belt_distance = abs(float(plane.normal @ plane.centroid))
+        measure_parcel_geometry(parcel, heights, frame, belt_distance)
     if diagnostics is not None and diagnostics.wants("parcels"):
         footprint_image = cv2.cvtColor(footprint.astype(np.uint8) * 255, cv2.COLOR_GRAY2BGR)
         cv2.drawContours(footprint_image, [outline], -1, (0, 255, 0), 1)
-        cv2.polylines(footprint_image, [np.round(cv2.boxPoints(rect)).astype(np.int32)], True, (0, 0, 255), 1)
         diagnostics.record("parcels", "measurement_footprint", image=footprint_image,
-                           explanation="Actual parcel footprint grid used for area, dimensions and volume.",
+                           explanation="Top-view footprint used for the minimum-area filter.",
                            candidate=parcel_index, cell_mm=cell, origin_plane_mm=origin,
                            length_mm=parcel.length_mm, width_mm=parcel.width_mm,
-                           height_99th_mm=parcel.max_height_mm, volume_cm3=parcel.volume_cm3)
+                           height_mm=parcel.height_mm, volume_cm3=parcel.volume_cm3)
 
-    measure_parcel_volume(parcel, footprint, cell_heights, parcel_heights, cell)
 
-    if color_img is not None:
-        lab = mean_lab(color_img, parcel.mask, color_lab)
-        if lab is not None:
-            parcel.color_lab = lab
+def _visible_area_mm2(contour, xyz, plane):
+    points = contour.reshape(-1, 2)
+    outline = xyz[points[:, 1], points[:, 0]]
+    outline = outline[np.all(np.isfinite(outline), axis=1)]
+    if len(outline) < 3:
+        return None
+    flat = plane.to_plane_coords(outline)[:, :2].astype(np.float32)
+    return float(cv2.contourArea(cv2.convexHull(flat)))
 
 
 @dataclass
@@ -393,7 +369,6 @@ class PartialParcel:
 
     contour: np.ndarray = field(repr=False)
     sides: list
-    area_mm2: float | None = None  # of the visible part (convex hull in the belt plane)
 
     @property
     def center_px(self):
@@ -401,19 +376,15 @@ class PartialParcel:
 
     def to_dict(self):
         return {
-            "center_px": [round(float(v), 1) for v in self.center_px],
-            "bbox_px": [int(v) for v in cv2.boundingRect(self.contour)],
+            "bbox_px": list(cv2.boundingRect(self.contour)),
             "clipped": self.sides,
-            "visible_area_mm2": None if self.area_mm2 is None else round(float(self.area_mm2)),
         }
 
 
-def extract_parcels(xyz, plane, color_img=None, config: ParcelConfig | None = None, ignore_mask=None,
-                    heights=None, color_lab=None, partial=None, regions=None, diagnostics=None,
-                    region_dilation_px=(0, 0)):
-    """Find and measure parcels; optional frame-wide ``heights``/``color_lab`` avoid repeated conversions.
-
-    ``color_img`` must be BGR aligned with the point cloud; supplied LAB must be its OpenCV 8-bit conversion.
+def extract_parcels(xyz, plane, config: ParcelConfig | None = None, ignore_mask=None, *,
+                    heights=None, partial=None, regions=None, diagnostics=None,
+                    region_dilation_px=(0, 0), frame=None, track_positions=False):
+    """Find parcels, with report geometry when a Zivid frame supplies camera intrinsics.
     Pass a list as ``partial`` to receive the parcels cut off by the field-of-view edge (``PartialParcel``).
     With ``regions`` (point-cloud bool masks, e.g. YOLO parcel boxes) parcels are segmented per region
     (``get_region_contours``) and then measured in 3D as usual.
@@ -421,18 +392,20 @@ def extract_parcels(xyz, plane, color_img=None, config: ParcelConfig | None = No
     config = config or ParcelConfig()
     if heights is None:
         heights = height_map(xyz, plane)
-    if color_img is not None and color_lab is None:
-        color_lab = cv2.cvtColor(color_img, cv2.COLOR_BGR2LAB)
     parcels = []
     clipped = [] if partial is not None else None
+    region_indices = []
     contours = (get_parcel_contours(heights, config, ignore_mask, clipped, diagnostics) if regions is None
                 else get_region_contours(heights, regions, config, ignore_mask, clipped, diagnostics,
-                                         region_dilation_px))
+                                         region_dilation_px, region_indices))
     for index, contour in enumerate(contours):
         mask = np.zeros(heights.shape, np.uint8)
         cv2.drawContours(mask, [contour], -1, 1, -1)
-        parcel = Parcel(contour, mask.astype(bool), get_parcel_area(contour))
-        measure_parcel(parcel, xyz, heights, plane, color_img, config, color_lab, diagnostics, index)
+        parcel = Parcel(contour, mask.astype(bool))
+        if regions is not None:
+            parcel.region_index = region_indices[index]
+        measure_parcel(parcel, xyz, heights, plane, config, diagnostics, index, frame,
+                       track_positions=track_positions)
         if parcel.area_mm2 is not None and parcel.area_mm2 >= config.min_area_mm2:
             parcels.append(parcel)
             accepted = True
@@ -449,7 +422,7 @@ def extract_parcels(xyz, plane, color_img=None, config: ParcelConfig | None = No
             area = _visible_area_mm2(contour, xyz, plane)
             accepted = area is not None and area >= config.min_area_mm2
             if accepted:
-                partial.append(PartialParcel(contour, sides, area))
+                partial.append(PartialParcel(contour, sides))
             if diagnostics is not None and diagnostics.wants("parcels"):
                 image = np.zeros(heights.shape, np.uint8)
                 cv2.drawContours(image, [contour], -1, 255, 2)

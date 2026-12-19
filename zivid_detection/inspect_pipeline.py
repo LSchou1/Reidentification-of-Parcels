@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from feature_walkthrough import feature_walkthrough
-from parcel_catalog import ParcelCatalog, _config_from_dict, _same_file_key
+from parcel_catalog import ParcelCatalog, _config_from_dict, _same_file_key, dimensions
 from passage_tracking import TemporalConfig
 from parcel_pipeline import draw_analysis, make_analyzer
 from pipeline_diagnostics import DiagnosticTrace, WORKFLOWS
@@ -102,7 +102,6 @@ def _matching_event(trace, features_path, frame_path, current_analysis, settings
             records.append(record)
             if _same_file_key(record["file"]) == target:
                 target_record = record
-                break
     if target_record is None:
         raise ValueError(f"No record for {frame_path} in {features_path}")
 
@@ -113,7 +112,21 @@ def _matching_event(trace, features_path, frame_path, current_analysis, settings
     result = []
     score_evidence = None
     package_ids = []
-    for record in records:
+    if temporal is not None:
+        finalized = catalog.replay_temporal(records)
+        for file, sightings in finalized:
+            if _same_file_key(file) == target:
+                result = [{"parcel": f"P{s.parcel_index}", "package": package, "confidence": s.confidence,
+                           "reason": s.reason, "breakdown": s.breakdown} for package, s in sightings]
+        package_ids = [package.id for package in catalog.parcels]
+        scores = []
+        for match in result:
+            candidates = {item["package"]: item["confidence"] for item in match["breakdown"]["candidates"]}
+            scores.append([candidates.get(package, 0.0) for package in package_ids])
+        score_evidence = {"scores": scores, "threshold": config.match_threshold}
+    else:
+        records = records[:records.index(target_record) + 1]
+    for record in ([] if temporal is not None else records):
         if _same_file_key(record["file"]) != target:
             catalog.add_frame(record["file"], record["parcels"])
             continue
@@ -121,7 +134,8 @@ def _matching_event(trace, features_path, frame_path, current_analysis, settings
         matches = catalog.add_frame(record["file"], record["parcels"], diagnostics=trace)
         score_evidence = trace.events[-1]["details"]
         for index, (package, confidence, reason) in enumerate(matches):
-            sighting = catalog.parcels[int(package.split("-")[-1]) - 1].sightings[-1]
+            sighting = next(s for p in catalog.parcels if p.id == package for s in p.sightings
+                            if _same_file_key(s.file) == target and s.parcel_index == index)
             result.append({"parcel": f"P{index}", "package": package, "confidence": confidence,
                            "reason": reason, "breakdown": sighting.breakdown})
 
@@ -132,6 +146,8 @@ def _matching_event(trace, features_path, frame_path, current_analysis, settings
     explanation = ("Replayed from ordered saved features in a fresh in-memory catalog; no production catalog was read "
                    "or written." if matches_analysis else
                    "Saved features differ from this re-analysis; package IDs are not linked to current detections.")
+    if temporal is not None:
+        explanation += " Temporal IDs use complete passages; scores compare their aggregates with all earlier passages."
     image = _matching_image(result, score_evidence.get("scores", []), package_ids)
     trace.record("matching", "catalog_replay", image=image, status=status, explanation=explanation,
                  features_file=str(features_path), compared_frames=len(records), initial_catalog="empty",
@@ -144,24 +160,26 @@ def _same_parcel_features(current, saved):
     if len(current) != len(saved):
         return False
     for actual, expected in zip(current, saved):
-        if not _same_fields(actual, expected, (
-                "bbox_px", "image_bbox_px", "length_mm", "width_mm", "max_height_mm", "volume_cm3",
-                "color_lab", "barcodes")):
+        if not _same_fields(actual, expected, ("image_bbox_px", "volume_cm3", "color_lab", "barcodes")):
+            return False
+        if not _same_value(dimensions(actual), dimensions(expected)):
             return False
         labels_a, labels_b = actual.get("labels", []), expected.get("labels", [])
         if len(labels_a) != len(labels_b):
             return False
         for label_a, label_b in zip(labels_a, labels_b):
             if not _same_fields(label_a, label_b, (
-                    "boundary", "texts", "corners_px", "length_mm", "width_mm", "paper_lab",
-                    "dhash", "dhash_180", "on_parcel")):
+                    "boundary", "texts", "corners_px", "length_mm", "width_mm", "paper_lab", "on_parcel")):
                 return False
             barcodes_a, barcodes_b = label_a.get("barcodes", []), label_b.get("barcodes", [])
             if len(barcodes_a) != len(barcodes_b):
                 return False
             for barcode_a, barcode_b in zip(barcodes_a, barcodes_b):
                 if not _same_fields(barcode_a, barcode_b, (
-                        "text", "format", "kind", "geometry", "sdk_box_px", "corners_px", "guided_status")):
+                        "text", "format", "kind", "geometry", "sdk_box_px", "corners_px",
+                        "length_mm", "height_mm")):
+                    return False
+                if not _same_value(barcode_a.get("on_parcel"), barcode_b.get("on_parcel")):
                     return False
     return True
 
@@ -208,7 +226,7 @@ def inspect(args):
         raise FileNotFoundError(f"Input ZDF not found: {args.input}")
     if not args.empty_conveyor.is_file():
         raise FileNotFoundError(f"Empty-belt capture not found: {args.empty_conveyor}")
-    if args.speed and not args.conveyor_transform.is_file():
+    if args.conveyor_transform is not None and not args.conveyor_transform.is_file():
         raise FileNotFoundError(f"Conveyor transform not found: {args.conveyor_transform}")
     if args.features is not None and not args.features.is_file():
         raise FileNotFoundError(f"Features file not found: {args.features}")
@@ -223,7 +241,7 @@ def inspect(args):
         with zivid.Application():
             analyzer = make_analyzer(
                 args.empty_conveyor,
-                (args.speed, args.conveyor_transform) if args.speed else None,
+                (args.speed, args.conveyor_transform) if args.conveyor_transform is not None else None,
                 args.detectors,
                 diagnostics=trace,
             )

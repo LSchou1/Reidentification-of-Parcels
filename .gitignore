@@ -28,6 +28,11 @@
 *.pcd
 *.7z
 *.zip
+Test.tex
+Median_Passage.tex
+/Figures/
+/facit-editor-kitV2/
+AI_README.md
 
 # Environments and generated development files are recreated, not published.
 **/.venv/

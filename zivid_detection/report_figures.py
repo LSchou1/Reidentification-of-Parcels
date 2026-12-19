@@ -267,20 +267,14 @@ def _top_view(analyzer, analysis, trace, cell_mm=1.0):
     canvas = _height_image(grid, vmax)[:, :grid.shape[1]].copy()
     canvas[np.isnan(grid)] = 255
 
-    def cell(point):
-        return tuple(np.round((orient(point)[:2] - origin) / cell_mm).astype(int))
-
     for index, (observation, points) in enumerate(zip(analysis.parcels, clouds)):
         parcel = observation.parcel
         if not len(points):
             continue
         rect = cv2.minAreaRect(((points[:, :2] - origin) / cell_mm).astype(np.float32))
         cv2.polylines(canvas, [np.round(cv2.boxPoints(rect)).astype(np.int32)], True, (0, 0, 0), 2)
-        for label in observation.labels:
-            if label.center_xyz_mm is not None:
-                cv2.circle(canvas, cell(plane.to_plane_coords(label.center_xyz_mm)), 6, (0, 0, 0), -1)
         if parcel.length_mm is not None:
-            text = f"P{index} {parcel.length_mm:.0f}x{parcel.width_mm:.0f}x{parcel.max_height_mm:.0f} mm"
+            text = f"P{index} {parcel.length_mm:.0f}x{parcel.width_mm:.0f}x{parcel.height_mm:.0f} mm"
             anchor = np.array(rect[0]) - [rect[1][0] / 2, 0]
             _put(canvas, text, np.maximum(anchor, 5), (255, 255, 255), 0.7)
     return _with_colorbar(canvas, 0, vmax)

@@ -93,16 +93,37 @@ Competing associations within 10% of position tolerance are uncertain and
 competing old tracks are retired. Missing geometry or invalid timing fails
 temporal replay, rather than silently using appearance-only continuity.
 
-New passages are ineligible for an identity before the measured minimum lap
-interval from its most recent passage start. This veto precedes catalog
-assignment and decisive barcode matching; an older matching sighting cannot
-bypass it. A continued passage keeps its identity based on motion association
-(its reported confidence of 1 is a continuity decision, not measured accuracy).
-After the minimum interval, physical features/barcodes still decide. No
-arbitrary maximum lap time rejects a parcel that missed a lap or stopped.
+Temporal identity assignment is offline: track all ordered frames, close the
+final passage, then match completed passage descriptions. Median sorted physical
+dimensions, volume and Lab colour use available measurements only. Corresponding
+labels are associated one-to-one with turn-aware geometry, then their sorted
+dimensions, normalized position and Lab colour are median-aggregated. Orientation
+uses a circular median modulo 180° (90° for nearly square labels). Barcode-only
+geometry remains separate from actual labels; all distinct decoded strings remain.
 
-Timing is opt-in and requires measured minimum lap, maximum continuity gap,
-position tolerance and signed plane velocity. Live-Flow runs at 200 mm/s with
+A completed passage is compared with every earlier completed passage of each ID;
+the best passage score is the ID score. Within a passage, tracking already shows one
+parcel, so its labels are trusted to recur: the passage keeps one group per label
+(the most common count among frames that see labels, ties keep more), and every
+detection joins its closest group by running median without a threshold; extra
+detections in a frame are dropped. Barcode regions are grouped the same way. Frames
+are aligned to the passage
+using all four 90° turns, because a near-square parcel can swap measured length and
+width. Passage-to-passage label comparison also tries all four turns. Barcodes use the existing rule per
+passage pair: shared decoded lists are decisive and disjoint nonempty lists
+reject that pair. Minimum-lap eligibility precedes barcode scoring. Passages are
+assigned in batches: each batch is every waiting passage on the belt when the
+next one completes, and one-to-one assignment maximizes eligible scores, so
+overlapping passages cannot share an ID while nonoverlapping returns can reuse
+one. Only passages that finished before a passage started are compared with it.
+New IDs are created deterministically in replay order. Every original sighting
+receives the final passage decision and evidence (including the best-matching
+earlier passage), without changing input features. No maximum lap time rejects
+stopped parcels.
+
+The report's fixed timing window applies in the ordinary catalog. Final-system baseline replay disables it, and
+calibrated passage replay uses its own measured minimum lap. The latter requires measured minimum lap, maximum continuity gap,
+position tolerance and signed plane velocity. Only raw analysis in this calibrated experiment writes conveyor-plane positions for replay. Live-Flow runs at 200 mm/s with
 a lap of about 185-189 s (`min_lap_s` 170). The two READMEs contain commands,
 prerequisites and the deferred labelled evaluation procedure. Catalog size,
 temporal eligibility and synthetic tests cannot prove real-data identity
@@ -143,18 +164,11 @@ Several datasets run one after another; a failing dataset is reported and the re
 
 ## 1. Belt plane and height map
 
-The plane is fitted **once, from the empty-belt capture** (`ConveyorPlane.fit_empty_belt` in
-[label_features.py](label_features.py)), with a trimmed least-squares fit:
-1. Up to 60,000 valid points, taken as an even grid subsample (deterministic, no random sampling).
-2. A least-squares plane (SVD: the normal is the direction of least spread) through all of them.
-3. Refit through only the points close to the previous plane, and repeat until the set stops changing. "Close"
-   starts at the median distance, because raised guards pull the first fit a few mm off the belt while the belt is
-   still the closer half; it then tightens to 4 mm.
-4. If fewer than 50 % of the points end within 4 mm of the plane, the capture is rejected ("is this an empty-belt
-   capture?"). On the real empty belt about 82 % are, and the result matches the earlier RANSAC fit to 0.003°.
-
-The normal is oriented towards the camera, and the plane is stored as a rotation + centroid: `to_plane_coords` gives
-belt X/Y in mm and Z = height above the belt.
+When a camera-to-conveyor matrix exported from Zivid Studio is supplied, use its Z=0 plane.
+The normal faces the camera, so points above the belt have positive height even with an older matrix
+whose Z axis faces away from the camera. Each frame shares one float32 height map in mm.
+Without a matrix, the plane is fitted once from the empty-belt capture using trimmed least squares.
+The empty-belt capture still supplies the guard mask with a Studio matrix.
 
 **Ignore mask:** everything already more than 2 mm high on the empty belt (side guards, rails), plus pixels outside
 the belt's left/right boundaries, is dilated by 7 px and cleared from every frame's parcel mask. The boundaries are
@@ -177,40 +191,19 @@ parcels found in 3D.
 
 ---
 
-## 2. Moving-belt colour correction ([conveyor_color.py](conveyor_color.py))
+## 2. Moving-belt colour correction
 
-Only applies when the dataset speed is > 0. The colour image is exposed before the 3D patterns, so on a moving belt
-the point-cloud colours belong to where the objects *were*.
+The report uses a measured delay of 90 ms. At 200 mm/s the shift is 18 mm. At other configured
+speeds the shift is speed × 0.09 s. The direction is the projection of camera image-down onto the
+conveyor plane. Project the shifted 3D points with the frame intrinsics and lens distortion, then sample
+the point-cloud colours bilinearly. This reuses the projection and interpolation in
+[Pre_Processing.py](../features/Pre_Processing.py).
 
-**Delay** (`capture_timeline`), from the settings stored in the ZDF and the timing model behind Zivid's acquisition
-speed calculator (per camera model):
-- 3D image period = max(202 µs + 3D exposure, readout time for the sampling mode).
-- 3D start = total acquisition time (from the ZDF) − number of patterns × period.
-- 3D middle = 3D start + (patterns − 1)/2 × period + exposure/2.
-- Colour time = 2D exposure / 2.
-- **delay = 3D middle − colour time.** For example, about 90 ms in SpeedTest-01ms, i.e. a 9 mm shift at 100 mm/s.
-
-| Value | Source |
-|---|---|
-| Camera model, 2D and 3D exposure, sampling mode, engine | ZDF (`frame.settings`, `frame.camera_info`) |
-| Total acquisition time | ZDF (`frame.info.metrics.acquisition_time`), measured by the camera |
-| Lens intrinsics | ZDF (`estimate_intrinsics(frame)`) |
-| Frame overhead (202 µs), readout per sampling mode, patterns per engine | Constants from Zivid's timing model |
-| Belt speed | `datasets.json` / `--speed` |
-
-Assumed: the 2D image is taken first, starting at t = 0, and the 3D patterns run back to back at the end. The time
-between consecutive frames is not used. A 3D-only capture with the same settings would give a measured 3D duration to
-replace the modelled `patterns × period`, which would check both the constants and the "no gap" assumption.
-
-**Resampling:**
-1. Belt direction in camera coordinates: image "down" (0, 1, 0) projected onto the belt plane from the transform.
-   The belt is assumed to move from the top to the bottom of the image.
-2. Each 3D point is moved back by speed × delay along that direction.
-3. It is projected into the colour image with the camera intrinsics (including k1–k3 and p1–p2 lens distortion).
-4. Its colour is sampled there with bilinear interpolation. Points that project outside the image keep their colour.
-
-This is done in chunks of 4,096 points to limit memory. If the correction fails, the frame is analysed with the raw
-colours and a warning is printed once. Only colours are corrected; 3D positions and label sizes are not.
+YOLO, label detection and colour measurements use the corrected image. When the 2D and cloud
+sizes differ, the corrected image is resized to the 2D dimensions for detection. The Zivid SDK
+decodes the native Frame2D. Its boxes are mapped through the same sampling coordinates before
+comparison with YOLO boxes and label assignment. A box without projected 3D support cannot be
+assigned in the corrected image.
 
 ---
 
@@ -266,26 +259,16 @@ grey, but they are **never catalogued**: their size and volume would be wrong.
 Only partial parcels with a visible area of at least 5,000 mm² are kept. The area is the convex hull of the contour's
 points in the belt plane.
 
-### 3.3 Measuring a whole parcel (`measure_parcel`)
-Uses points inside the contour that are more than 2 mm high.
+### 3.3 Measuring a whole parcel
 
-- **Height:** the 99th percentile of all point heights (the top 1 % is skipped to ignore spikes). This is the height of
-  the parcel's highest part above the belt, so a tilted box reads taller than its own side length. The volume below
-  uses every point's height.
-- **Top view:** the points are projected into belt-plane coordinates and rasterised on a 2 mm grid, keeping the
-  maximum height per cell, with a 3×3 closing.
-  - **Footprint:** the largest outline in the grid, filled. Its area is used only by the minimum-area filter; area and
-    circumference are not saved or compared.
-  - **Length, width, orientation:** the smallest rectangle, at any angle, that contains the whole footprint
-    (`cv2.minAreaRect`). It is computed exactly, not by trial and error: the smallest enclosing rectangle always has
-    one side along an edge of the footprint's convex hull, so OpenCV only tests those few angles ("rotating
-    calipers") and keeps the smallest. The orientation is the long side's angle in belt coordinates (−90° to 90°).
-  - **Volume:** the sum over footprint cells of cell height × 4 mm². Empty cells (holes in the point cloud) get the
-    parcel's median height.
-- **Colour:** the mean LAB colour (refined to the material colour after label assignment, see §5).
+The original functions in [features](../features) receive the parcel outline, the belt-relative
+height map and the frame intrinsics. Length and width use the smallest rectangle around the outline, scaled to mm
+at the median parcel height. The height saved for matching is the median of finite point heights inside the outline.
+Volume still uses the contour area scaled at the median height, multiplied by that median height.
+Replaying saved features keeps their original dimensions; reanalyse captures to apply the updated measurement.
 
-Parcels with a footprint under `min_area_mm2` = 5,000 mm² (about 7×7 cm) are dropped. Parcels are sorted top to bottom,
-then left to right, which gives their index P0, P1, … in a frame.
+The top-view footprint is used for the minimum-area filter and to locate the parcel in the conveyor plane.
+Parcels smaller than 5,000 mm² are dropped. Whole parcels are sorted top to bottom, then left to right.
 
 ---
 
@@ -326,9 +309,8 @@ rotated outline is measured inside each box, enlarged by 10 %:
      image pixels.
 - **Matrix:** Otsu threshold, closing, the largest dark blob → minimum-area rectangle. It must be roughly square and
   fit the SDK box.
-- **Fallback:** if the outline can't be measured, the SDK box is kept (`geometry: "sdk_box"`), without angle or size.
-- **Read direction:** every decoded code also reports `read_angle_deg`, the SDK read direction in [0, 360)° clockwise
-  as displayed (0 = upright, 180 = upside down), also with the `sdk_box` fallback.
+- **Fallback:** if the outline cannot be measured, keep the SDK box (`geometry: "sdk_box"`).
+- The SDK read direction guides barcode refinement. The exported sticker angle is relative to the parcel.
 
 ### 4.3 Label around a barcode
 A shipping label is a light, evenly coloured sheet with print on it. The idea is simple: start at the barcode and look
@@ -376,16 +358,12 @@ Labels with only text (or with an unreadable code) are found from the print inst
      stops a whole white parcel on the belt being taken as a label.
 4. **Merge:** if it covers labels already found, they are merged into one.
 
-### 4.5 Label description and 3D measurement
-- **Paper colour:** the mean LAB of all label pixels in the original image, including print.
-- **Print fingerprint:** a 64-bit difference hash (dHash) of the label rectified to 64 px high, stored for both 0° and
-  180°, so a turned label still matches.
-- **Size in mm** (`_measure`):
-  1. The label's 3D points get an SVD plane fit.
-  2. A RANSAC homography maps image pixels to that plane.
-  3. The label and barcode corners are mapped through it, which works even where edge points are missing.
-  - This gives the label length, width, area, 3D centre and orientation on the belt, and each barcode's length and
-    height in mm.
+### 4.5 Label and barcode features
+
+- **Size:** map the four corners to point-cloud pixels, take the mean of their heights, then convert the sides of
+  their minimum-area rectangle to mm at that distance. A missing depth sample leaves the size unavailable.
+- **Label colour:** take the mean Lab inside the label after excluding barcode polygons.
+- **Pose:** both labels and barcodes get a 2D placement and orientation relative to the parcel box.
 
 ### 4.6 Optional YOLO detectors ([yolo_detector.py](yolo_detector.py))
 To compare the Zivid barcode API and the heuristics above with machine learning, each stage can use the
@@ -398,7 +376,7 @@ its boxes by class and confidence. The default stays the 3D + heuristic + API pi
 | Stage | Option | Method |
 |---|---|---|
 | Parcels | `--parcel-detector yolo` | Each YOLO parcel box (most confident first) is mapped to the point-cloud grid. Isolated boxes expand by 30 image pixels before height segmentation to recover outlines clipped by a tight box. Expansion is disabled when box masks overlap or lie near the measured field-of-view edge, and it is clipped at other boxes. Inside the region, points above the existing height threshold and not already taken form one parcel (opening/closing, largest contour); the field-of-view check of 3.2 still marks partial parcels. Measurement (3.3) is unchanged. Touching parcels split only when YOLO provides separate boxes. |
-| Labels | `--label-detector yolo` | YOLO label boxes are the labels (`boundary: "yolo"`). A barcode joins the box containing its centre; decoded or YOLO codes outside every box get a barcode-only label (4.3, step 3). No text-only labels (4.4). Description and 3D measurement (4.5) are unchanged. |
+| Labels | `--label-detector yolo` | YOLO label boxes are the labels (`boundary: "yolo"`). A barcode joins the box containing its centre; decoded or YOLO codes outside every box get a barcode-only label (4.3, step 3). No text-only labels (4.4). The sticker features use the YOLO box corners. |
 | Barcodes | `--barcode-detector yolo` | YOLO barcode boxes only (`geometry: "yolo"`, `source: "yolo"`), not decoded; side ratio ≥ 0.75 → `2d`, else `1d`. The SDK is not called. |
 | Barcodes | `--barcode-detector yolo-guided` | YOLO boxes (lower threshold, 0.2) are padded by 15 %. The SDK still searches the **whole** frame (SDK 2.19 accepts only a whole `Frame2D`, no crop), but only linear candidates centred in a box are decoded and only matrix codes centred in a box are kept. Each YOLO box is then `decoded` (an SDK code lies in it; `source: "zivid+yolo"`), `sdk_candidate_not_decoded` (an undecoded SDK candidate lies in it; the YOLO box replaces it) or `missed_by_sdk`. |
 
@@ -418,13 +396,11 @@ boxes with the Zivid API on the frozen test split. It does not change the live p
 
 - **Label → parcel:** each label mask is mapped to the point-cloud grid; the parcel with the largest overlap gets it.
   Labels with no overlap are stored as `unassigned_labels`.
-- **Label pose on the parcel** (`label_placement_on_parcel`): the label centre is mapped from image pixels to the
-  point-cloud grid and stored as `center_uv` fractions of the parcel's 2D minimum-area rectangle. The angle remains
-  relative to the parcel orientation in conveyor XY. During comparison the fractions rotate about `[0.5, 0.5]`.
-  This legacy 2D placement is perspective-dependent; catalog entries without `center_uv` skip the position score.
-- **Material colour** (`material_color`): the parcel's mean LAB colour without assigned label masks (dilated 5×5).
-  White/grey pixels, undetected labels and glare are retained. At least 25 % of the parcel must remain after detected
-  label removal; otherwise the initial whole-parcel mean is kept.
+- **Sticker pose:** project the label or barcode centre along the long and short sides of the parcel box.
+  The relative angle is between the corresponding long axes in the image. YOLO mode uses the original parcel OBB.
+  The 3D parcel detector uses an enclosing rectangle around its contour.
+- **Material colour:** take the mean Lab from the motion-corrected cloud colours inside the parcel contour after
+  masking the polygons of detected labels and barcodes. A fully covered parcel has no material colour.
 - **Output:** one JSON line per frame in `features.jsonl`: `file`, `timestamp`, `parcels`, `partial_parcels`,
   `unassigned_labels`, `color_correction`, and `detectors` when a YOLO option is used (methods, weights SHA-256,
   thresholds, inference time, guided counts). With `--debug`, every barcode result is printed, and candidate images
@@ -450,47 +426,20 @@ boxes with the Zivid API on the frozen test split. It does not change the live p
 Each parcel in a frame is compared with **every sighting** of every package in the catalog. A package's score is its
 best sighting, because each sighting may show another side or turn. All settings are in `CompareConfig`.
 
-### Stage 1: tracking number
-A decoded value of 8 or more characters on both sightings → the same package, confidence 1.0. Different tracking
-numbers do not count against a match by default (`conflicting_barcode_factor` = 1.0), because only one of several
-labels may be readable per capture.
+1. **Timestamp.** Reject a pair whose timestamps differ by more than 8 s and less than 100 s.
+2. **Decoded barcodes.** A shared decoded value matches. If both sightings have decoded values and none is shared,
+   reject the pair. Continue when a decoded value is missing on either side.
+3. **Universal features.** Compute symmetric relative deviations for volume and each of the three sorted
+   dimensions (saved as `dimensions_mm`), and CIE76 distance for Lab. Convert each deviation to a Gaussian similarity and multiply the
+   similarities raised to their weights. Reject pairs below the universal threshold (0.50 by default).
+4. **Occasional features.** Pair labels and barcodes separately using Hungarian assignment. Both use their
+   sorted sizes, relative angle and normalized placement. Labels also use colour. Apply the same weighted
+   product to each pair. Try the layout at 0° and 180°, then use the higher mean similarity to close that
+   fraction of the gap to 1.0.
+   The denominator is the smaller label count plus the smaller barcode count.
 
-### Stage 2: physical features
-Each feature gives a similarity `exp(−½ (difference / tolerance)²)`: 0.61 at one tolerance, 0.14 at two.
-
-| Feature | Difference | Tolerance | Weight |
-|---|---|---|---|
-| Colour | CIE76 ΔE of material LAB | 10 | 1 |
-| Dimensions | RMS of per-dimension errors over the three dimensions sorted largest first | 12 mm + 8 % per dimension | 3 |
-| Volume | \|log(volume ratio)\| | 0.2 (about 20 %) | 6 |
-
-- **Combining:** a weighted *geometric* mean, so one feature that clearly disagrees pulls the score down.
-  A weight of zero disables a comparison term; it cannot contribute when it is the only available measurement.
-- **Sorted dimensions:** a parcel standing upright still matches itself lying down.
-- **Same face up:** the two max heights are reported as metadata when they agree within the dimension tolerance.
-
-**Label boost:** labels can only raise the score.
-- **Pairing:** labels are paired one-to-one (Hungarian assignment). Each pair is scored on:
-
-  | Feature | Tolerance | Weight |
-  |---|---|---|
-  | Size | 8 mm + 5 % | 1 |
-  | Area | \|log(area ratio)\| 0.15 | 1 |
-  | Paper colour | ΔE 12 | 1 |
-  | Print (dHash) | 8 bits = identical, 26 bits = unrelated | 1 |
-  | Position on the parcel | Euclidean `center_uv` distance / √2; 0.0972 (3 × 0.0324 standard deviation) | 1 |
-  | Angle | 13° | 0.5 |
-  | Shared code | — | 2 |
-  | Barcode size (sorted length/height of the closest barcode, decoded or not) | 5 mm | 1 |
-
-- **Turns:** the parcel is tried turned by 0° and 180°, plus 90° and 270° if width/length > 0.85.
-- **Weak pairs:** pairs under 0.35 are dropped.
-- **Label score:** the sum of the pairs divided by the smaller label count, so extra labels on one side don't hurt.
-- **Short codes:** shared short codes (sort codes) add a Jaccard score (weight 1 vs. 3 for labels).
-- **Applying it:** `confidence = physical + 0.5 × identity × (1 − physical)`.
-
-**Colour veto:** ΔE > 8 halves the confidence (also after a label boost). Repeat sightings of a package measure ΔE 0–3;
-a black vs. dark-grey bag measures about 14.
+Existing JSONL files can still be read. Re-extract captures to obtain the report measurements and barcode poses in
+those records.
 
 ### Decision (`ParcelCatalog.add_frame`)
 1. **Score matrix:** frame parcels × catalog packages.
@@ -501,7 +450,7 @@ a black vs. dark-grey bag measures about 14.
    *Hungarian assignment* solves the "who goes with whom" problem: given a table of scores between N parcels and M
    packages, it finds the one-to-one pairing with the highest total score (SciPy's `linear_sum_assignment`). Simply
    giving each parcel its best package could hand one package to two parcels; this can't. The same method pairs the
-   labels of two sightings in the label boost.
+   stickers of two sightings in the optional feature boost.
 3. **Matched:** a sighting is added (file, parcel index, timestamp, confidence, reason, full breakdown). The match is
    flagged *ambiguous* if the second-best package scores within 0.05.
 4. **Not matched:** a new package `PKG-nnn`. The reason records the best candidate and why it lost.
@@ -517,7 +466,7 @@ diagnostic collection; inspection never calls their writers, dataset cleanup or 
 
 The report groups actual intermediates by selected workflow: empty-belt plane and masks, height threshold and
 morphology, field-of-view classification, parcel measurement footprint, barcode outcomes, print suppression,
-barcode-edge searches, paper-growth checks, text-label candidate checks, label geometry and parcel assignment.
+barcode-edge searches, paper-growth checks, text-label candidate checks and parcel assignment.
 Each evidence item records its status and relevant values/limits; YOLO branches are recorded as selected, and
 heuristic branch evidence is present only when it ran. The matching workflow replays ordered `features.jsonl`
 records through the target frame into a fresh in-memory catalog; it does not use a saved catalog's package state.
@@ -543,7 +492,7 @@ for commands and provenance limits.
 
 ## Known limitations
 - **Merged parcels:** touching parcels become one shape and give an odd package with 1–2 sightings.
-- **Motion:** only colours are corrected for belt motion; label and barcode sizes in mm are not.
+- **Motion:** sticker size uses the four corner heights in the motion-aligned image. Size is unavailable if any corner has no valid depth.
 - **No tracking:** matching uses appearance only, so two identical-looking packages without a readable tracking number
   can be confused.
 - **Tuning:** thresholds are tuned for the current camera height and the native 2D resolution, and may need retuning

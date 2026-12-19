@@ -16,7 +16,6 @@ from pipeline_diagnostics import DiagnosticTrace
 
 def observation():
     return {
-        "bbox_px": [10, 20, 90, 80],
         "image_bbox_px": [20, 40, 180, 160],
         "length_mm": 400.0,
         "width_mm": 250.0,
@@ -93,10 +92,12 @@ class InspectorTests(unittest.TestCase):
         saved = [dict(observation(), length_mm=410.0)]
         self.assertFalse(_same_parcel_features(current, saved))
         self.assertTrue(_same_parcel_features(current, [observation()]))
+        self.assertTrue(_same_parcel_features(current, [dict(observation(), dimensions_mm=[400.0, 250.0, 60.0])]))
         current[0]["labels"] = [{"boundary": "paper_region", "texts": ["PKG"], "corners_px": [[0, 0]],
                                  "length_mm": 10.0, "width_mm": 8.0, "paper_lab": [230, 128, 128],
-                                 "dhash": "1", "dhash_180": "1",
                                  "on_parcel": {"center_uv": [0.5, 0.5], "angle_deg": 0.0}}]
+        self.assertTrue(_same_parcel_features(current, [dict(observation(), labels=[
+            {**current[0]["labels"][0], "ink_ratio": 0.3}])]))
         self.assertFalse(_same_parcel_features(current, [dict(observation(), labels=[
             {**current[0]["labels"][0], "corners_px": [[1, 0]]}])]))
 
@@ -109,17 +110,21 @@ class InspectorTests(unittest.TestCase):
             rows = [{"file": str(root / "first.zdf"), "parcels": [
                 {**observation(), "timestamp": "2026-01-01T00:00:00", "center_plane_mm": [0, 0]}]},
                 {"file": str(target), "parcels": [
-                    {**observation(), "timestamp": "2026-01-01T00:00:02", "center_plane_mm": [0, 0]}]}]
+                    {**observation(), "timestamp": "2026-01-01T00:00:02", "center_plane_mm": [0, 0]}]},
+                {"file": str(root / "later.zdf"), "parcels": [
+                    {**observation(), "timestamp": "2026-01-01T00:00:02.500", "center_plane_mm": [50, 0]}]}]
             features.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
             original = json.dumps({"temporal": {"min_lap_s": 10, "max_gap_s": 1,
                                                "position_tolerance_mm": 5, "velocity_plane_mm_s": [100, 0]},
                                    "parcels": [{"id": "must-not-be-loaded"}]})
             settings.write_text(original, encoding="utf-8")
             trace = DiagnosticTrace(["matching"])
-            analysis = SimpleNamespace(parcels=[SimpleNamespace(to_dict=lambda: rows[-1]["parcels"][0])])
+            analysis = SimpleNamespace(parcels=[SimpleNamespace(to_dict=lambda: rows[1]["parcels"][0])])
             _matching_event(trace, features, target, analysis, settings)
             event = next(event for event in trace.events if event["stage"] == "catalog_replay")
             self.assertEqual(event["details"]["matches"][0]["package"], "PKG-002")
+            self.assertEqual(event["details"]["compared_frames"], 3)
+            self.assertEqual(event["details"]["matches"][0]["breakdown"]["passage"]["sighting_count"], 2)
             self.assertEqual(settings.read_text(encoding="utf-8"), original)
 
     def test_parcel_trace_records_actual_stages_without_changing_measurements(self):
@@ -144,6 +149,7 @@ class InspectorTests(unittest.TestCase):
         xyz[40:120, 50:140, 2] = 950.0
         plane = ConveyorPlane.from_normal([0, 0, -1], [0, 0, 1000])
         parcel = extract_parcels(xyz, plane)[0]
+        parcel.volume_cm3 = 123.4
         analysis = SimpleNamespace(parcels=[ParcelObservation(parcel)], partial_parcels=[], unassigned_labels=[],
                                    timestamp=None, color_correction=None)
 
@@ -153,7 +159,8 @@ class InspectorTests(unittest.TestCase):
                         "Label pose on parcel"):
             self.assertIn(heading, text)
         self.assertNotIn("Circumference", text)
-        self.assertNotIn("| area_mm2 |", text)
+        for field in ("area_mm2", "area_px", "center_px", "center_plane_mm", "image_bbox_px"):
+            self.assertNotIn(f"| {field} |", text)
         self.assertIn(f"| volume_cm3 | {parcel.to_dict()['volume_cm3']} |", text)
 
 

@@ -5,11 +5,10 @@ every parcel already in the catalog. If the best confidence reaches ``match_thre
 package: the catalog does not get a duplicate, it only notes the new sighting (file, time, parcel index).
 Otherwise a new package is added. Two parcels in the same frame are never the same package.
 
-The comparison has two stages: a tracking number found on both sightings matches them at once; otherwise the
-physical features decide. It is rotation- and flip-invariant: the three dimensions are compared sorted (so a
-parcel standing upright matches it lying down), label positions and angles are measured in the parcel's own
-frame trying the 180 deg turn (and 90 deg for square-ish parcels), and labels only count when both sightings
-show labels on the same face up.
+The comparison follows the report's cascade: timestamp, decoded barcode, universal features and stickers.
+The three parcel dimensions are compared in descending order. Labels and barcodes are paired separately,
+trying a 180 degree turn of the whole sticker layout and quarter turns for nearly square parcels.
+Stickers can only raise the confidence.
 
     All saved captures:  python parcel_catalog.py --input ..\data\zivid\raw\Test-Captures1 --empty-conveyor ..\data\zivid\raw\Empty-Conveyor
     Re-use an analysis:  python parcel_catalog.py --features ..\data\zivid\results\Results\features.jsonl
@@ -35,8 +34,7 @@ Each dataset is written to ../data/zivid/results/Results-Catalog/<name>/ with it
 images and run_info.json. That folder is deleted before the dataset runs, so a re-run never mixes with an
 earlier one; other datasets' folders are left alone, and a folder holding .zdf files is never deleted.
 Datasets run one after another; a failing dataset is reported and the rest still run (exit code 1).
-Moving datasets (speed_mm_s > 0) get moving-belt color correction (see conveyor_color.py); label and barcode
-sizes/poses in mm are not corrected for the motion.
+Moving datasets (speed_mm_s > 0) use the report's motion-aligned image for sticker and parcel analysis.
 
 Performance options:
     --workers N          Saved-frame processes per dataset (default 1). Start with 2 if memory permits;
@@ -57,100 +55,73 @@ from __future__ import annotations
 import argparse
 from contextlib import nullcontext
 import csv
-from dataclasses import asdict, dataclass, field
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import sys
+from math import exp, sqrt
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
+
 from passage_tracking import PassageTracker, TemporalConfig
 
 from yolo_detector import add_detector_arguments, detector_arguments, detector_options
-LONG_BARCODE = 8  # decoded values at least this long are treated as unique tracking numbers
 OVERVIEW_ROWS_PER_PAGE = 40  # packages per overview image (JPEG allows at most 65535 px per side)
 OVERVIEW_MAX_CROPS = 12  # sightings shown per package (evenly spaced, first and last included)
 
 
 @dataclass
 class CompareConfig:
-    """Weights and tolerances of the comparison (calibrated on the test captures; adjust with more data).
-
-    The comparison has two separate stages:
-      1. Identity marks (barcodes and labels, which disappear when a parcel is flipped):
-         - a tracking number (decoded value of >= LONG_BARCODE characters) on both sightings decides at once
-           (confidence ``barcode_match_confidence``). Without a shared tracking number stage 2 decides, also
-           when both show different ones (``conflicting_barcode_factor`` = 1.0; lower it to penalise that);
-         - matching labels and shared short codes give an identity score that can only *raise* the result
-           (``label_boost``). Missing, hidden or differently detected labels never lower it.
-      2. Physical features (always visible): colour, the three dimensions and the volume. Each gives a
-         similarity in [0, 1]; a feature with tolerance ``t`` gives exp(-0.5 * (difference / t)^2), so 0.61 at
-         one tolerance and 0.14 at two. They are combined with a weighted *geometric* mean: the same package
-         must agree on every physical feature, so one clearly wrong feature pulls the score down.
-    Result without a tracking number: physical + label_boost * identity * (1 - physical), then the colour veto.
-    """
-
-    match_threshold: float = 0.90  # same package at or above this
-    ambiguity_margin: float = 0.05  # flag a match if the second-best package is this close
-    # ---- stage 1: identity marks
-    barcode_match_confidence: float = 1.0  # confidence of a shared tracking number
-    # Confidence is multiplied by this if both show tracking numbers and none is shared. 1.0 = the physical
-    # features decide alone (a parcel may carry several labels, and only one may be readable per capture).
-    conflicting_barcode_factor: float = 1.0
-    label_boost: float = 0.5  # share of the remaining gap to 1.0 closed by a perfect label match
-    identity_weights: dict = field(default_factory=lambda: {
-        "labels": 3.0,  # one-to-one label matching (size, colour, print, position, angle), same face up only
-        "barcode_values": 1.0,  # shared short (non-unique) values such as sort codes ("BG1"), if both have some
-    })
-    # ---- stage 2: physical features
+    match_threshold: float = 0.89
+    ambiguity_margin: float = 0.05
+    universal_threshold: float = 0.30
+    timestamp_gate: bool = False
     weights: dict = field(default_factory=lambda: {
-        "color": 1.0,  # colour of the parcel material (labels masked out), CIE-LAB
-        "dimensions": 3.0,  # the three box dimensions, compared sorted so any side may face up
-        "volume": 6.0,
+        "dimension1": 1.0,
+        "dimension2": 1.0,
+        "dimension3": 0.025,
+        "volume": 0.10,
+        "color": 1.0,
     })
-    color_tolerance: float = 10.0  # CIE76 delta-E; shiny bags change with their angle to the light
-    # A clearly different colour vetoes the match, also after a label boost.
-    # Repeats of one package measure delta-E 0-3; black vs dark-grey bag measures 13.7.
-    color_veto_delta_e: float = 8.0  # delta-E above which the colours count as different
-    color_veto_factor: float = 0.5  # confidence is multiplied by this when they do (1.0 = no veto)
-    # Each sighting gives three unordered dimensions (top-view length and width, and height). Both triples are
-    # sorted and compared largest-to-largest etc., so an upright parcel matches the same parcel lying down.
-    dimension_tolerance_mm: float = 12.0  # per dimension, plus dimension_tolerance_fraction of that dimension
-    dimension_tolerance_fraction: float = 0.08  # bags sag and bulge differently on each side
-    volume_tolerance: float = 0.2  # on |log(volume ratio)|: 0.2 ~ 20 %
-    square_ratio: float = 0.85  # width/length above this: the long axis may swap, so also try 90 deg turns
-    # labels
+    dimension_tolerance_fraction: float = 0.10
+    volume_tolerance: float = 0.12
+    color_tolerance: float = 10.0  # CIE76 distance in CIELAB giving a color similarity of about 0.61.
     label_weights: dict = field(default_factory=lambda: {
-        "size": 1.0, "area": 1.0, "color": 1.0, "print": 1.0, "position": 1.0, "angle": 0.5, "barcode": 2.0,
-        "barcode_size": 1.0})
-    label_size_tolerance_mm: float = 8.0  # plus 5 % of the label length
-    label_area_tolerance: float = 0.15  # on |log(label area ratio)|
-    barcode_size_tolerance_mm: float = 5.0  # on the length/height difference of the closest barcode
-    label_color_tolerance: float = 12.0  # delta-E of the label paper
-    label_position_tolerance: float = 0.0972  # 3 x 0.0324 standard deviation of normalized placement distances
-    label_angle_tolerance_deg: float = 13.0
-    print_same_bits: int = 8  # dHash distance (of 64 bits) still counted as an identical print
-    print_different_bits: int = 26  # distance from which the prints are unrelated
-    min_label_pair: float = 0.35  # weaker label pairs are left unmatched
+        "dimension1": 1.0,
+        "dimension2": 1.0,
+        "position": 1.0,
+        "angle": 1.0,
+        "color": 1.0,
+    })
+    label_size_tolerance: float = 0.1 # percentage
+    label_position_tolerance: float = 0.0972 # normalized
+    label_angle_tolerance_deg: float = 9.48
+    label_color_tolerance: float = 10.0  # CIE76 distance in CIELAB giving a color similarity of about 0.61.
 
 
-# ------------------------------------------------------------------------------------- comparison
+LABEL_UP_NAME = "FastSpeed-MainDataV2"
+LABEL_UP_FOLDER = f"Test-Captures-{LABEL_UP_NAME}"
+LABEL_UP_TRACKING = TemporalConfig(
+    min_lap_s=0.0,
+    max_gap_s=4.0,
+    position_tolerance_mm=90.0,
+    velocity_plane_mm_s=(-1.9801009679225972, 199.9901977601823),
+    frame_interval_s=0.23601776745498587,
+    image_mm_per_px=0.46733900978454795,
+)
+
+
 def _gauss(difference, tolerance):
-    return float(np.exp(-0.5 * (difference / tolerance) ** 2))
+    return exp(-0.5 * (difference / tolerance) ** 2)
 
 
 def _delta_e(lab_a, lab_b):
-    """CIE76 distance between two OpenCV 8-bit LAB colours (L*255/100, a+128, b+128)."""
+    """CIE76 distance between two OpenCV Lab8 colours."""
     scale = np.array([100.0 / 255.0, 1.0, 1.0])
     return float(np.linalg.norm((np.asarray(lab_a) - np.asarray(lab_b)) * scale))
-
-
-def _log_ratio(a, b):
-    return abs(float(np.log(max(a, 1e-6) / max(b, 1e-6))))
-
-
-def _hamming(a_hex, b_hex):
-    return bin(int(a_hex, 16) ^ int(b_hex, 16)).count("1")
 
 
 def _codes(observation):
@@ -158,245 +129,205 @@ def _codes(observation):
 
 
 def _values(observation):
-    return {b["text"] for b in _codes(observation) if b.get("text")}
+    values = observation.get("barcodes") or []
+    decoded = {code.get("text") for code in _codes(observation)}
+    return (set(values) | decoded) - {None, "", "blank"}
 
 
-def _barcode_sizes(label):
-    """(short, long) side in mm of every measured barcode in a label, decoded or not."""
-    return [sorted((c["length_mm"], c["height_mm"])) for c in label.get("barcodes", [])
-            if c.get("length_mm") is not None and c.get("height_mm") is not None]
+def _relative_deviation(a, b):
+    mean = (abs(a) + abs(b)) / 2
+    return abs(a - b) / mean if mean else 0.0
 
 
-def _rotate_pose(pose, quarter_turns):
-    if pose is None:
-        return None
-    center_uv = pose.get("center_uv")
-    if center_uv is not None:
-        x, y = center_uv
-        for _ in range(quarter_turns % 4):
-            x, y = 1.0 - y, x
-        center_uv = [x, y]
-    angle = pose.get("angle_deg")
-    if angle is not None:
-        angle = (angle + 90.0 * quarter_turns + 90.0) % 180.0 - 90.0
-    return {"center_uv": center_uv, "angle_deg": angle}
+def _dimension_similarities(a, b, tolerance):
+    if a is None or b is None:
+        return {}
+    return {f"dimension{index}": _gauss(_relative_deviation(first, second), tolerance)
+            for index, (first, second) in enumerate(zip(a, b), start=1)}
 
 
-def label_similarity(a: dict, b: dict, quarter_turns=0, config: CompareConfig | None = None):
-    """Similarity in [0, 1] of two label dicts, with ``b``'s parcel turned by ``quarter_turns`` x 90 deg."""
+def _weighted_score(similarities, weights):
+    """Multiply the available similarities raised to their weights (report equation 21)."""
+    confidence = 1.0
+    active = {}
+    for name, similarity in similarities.items():
+        weight = weights[name]
+        if weight > 0:
+            confidence *= similarity ** weight
+            active[name] = similarity
+    return confidence if active else 0.0, active
+
+
+def _size(record, width_key):
+    length, width = record.get("length_mm"), record.get(width_key)
+    return None if length is None or width is None else sorted((length, width), reverse=True)
+
+
+def _nearly_square(sides):
+    return sides is not None and min(sides) > 0.85 * max(sides)
+
+
+def _label_sides(label, measured_size):
+    corners = np.asarray(label.get("corners_px"))
+    if corners.shape != (4, 2):
+        return measured_size
+    return np.linalg.norm(np.roll(corners, -1, axis=0) - corners, axis=1)
+
+
+def label_similarity(a: dict, b: dict, quarter_turns=0, config: CompareConfig | None = None, *, barcode=False):
+    """Compare one label pair or one barcode pair using report sections 7.0.7, 7.0.8 and 8.4."""
     cfg = config or CompareConfig()
-    parts = {}
-    if a.get("length_mm") is not None and b.get("length_mm") is not None:
-        difference = np.hypot(a["length_mm"] - b["length_mm"], a["width_mm"] - b["width_mm"])
-        parts["size"] = _gauss(difference, cfg.label_size_tolerance_mm + 0.05 * max(a["length_mm"], b["length_mm"]))
-    if a.get("area_mm2") and b.get("area_mm2"):
-        parts["area"] = _gauss(_log_ratio(a["area_mm2"], b["area_mm2"]), cfg.label_area_tolerance)
-    sizes_a, sizes_b = _barcode_sizes(a), _barcode_sizes(b)
-    if sizes_a and sizes_b:
-        few, many = sorted((sizes_a, sizes_b), key=len)
-        parts["barcode_size"] = float(np.mean([max(_gauss(np.hypot(*np.subtract(s, t)), cfg.barcode_size_tolerance_mm)
-                                                   for t in many) for s in few]))
-    if a.get("paper_lab") is not None and b.get("paper_lab") is not None:
+    width_key = "height_mm" if barcode else "width_mm"
+    size_a, size_b = _size(a, width_key), _size(b, width_key)
+    parts = _dimension_similarities(size_a, size_b, cfg.label_size_tolerance)
+    if not barcode and a.get("paper_lab") is not None and b.get("paper_lab") is not None:
         parts["color"] = _gauss(_delta_e(a["paper_lab"], b["paper_lab"]), cfg.label_color_tolerance)
-    if a.get("dhash") and b.get("dhash"):
-        distance = min(_hamming(a["dhash"], b["dhash"]),
-                       _hamming(a["dhash"], b["dhash_180"]) if b.get("dhash_180") else 64)
-        parts["print"] = float(np.clip((cfg.print_different_bits - distance)
-                                       / (cfg.print_different_bits - cfg.print_same_bits), 0.0, 1.0))
-    pose_a, pose_b = a.get("on_parcel"), _rotate_pose(b.get("on_parcel"), quarter_turns)
-    if pose_a is not None and pose_b is not None:
-        center_a, center_b = pose_a.get("center_uv"), pose_b.get("center_uv")
-        if center_a is not None and center_b is not None:
-            difference = np.linalg.norm(np.asarray(center_a) - np.asarray(center_b)) / np.sqrt(2)
-            parts["position"] = _gauss(difference, cfg.label_position_tolerance)
-        if pose_a.get("angle_deg") is not None and pose_b.get("angle_deg") is not None:
-            difference = abs((pose_a["angle_deg"] - pose_b["angle_deg"] + 90.0) % 180.0 - 90.0)
-            parts["angle"] = _gauss(difference, cfg.label_angle_tolerance_deg)
-    texts_a, texts_b = set(a.get("texts") or []), set(b.get("texts") or [])
-    if texts_a and texts_b:
-        parts["barcode"] = 1.0 if texts_a & texts_b else 0.0
-    parts = {name: score for name, score in parts.items() if cfg.label_weights[name] > 0}
-    if not parts:
-        return 0.0, parts
-    weights = [cfg.label_weights[name] for name in parts]
-    return float(np.average(list(parts.values()), weights=weights)), parts
+    pose_a, pose_b = a.get("on_parcel") or {}, b.get("on_parcel") or {}
+    center_a, center_b = pose_a.get("center_uv"), pose_b.get("center_uv")
+    if center_a is not None and center_b is not None:
+        center_b = np.asarray(center_b)
+        for _ in range(quarter_turns % 4):
+            center_b = np.array([1.0 - center_b[1], center_b[0]])
+        distance = np.linalg.norm(np.asarray(center_a) - center_b) / sqrt(2)
+        parts["position"] = _gauss(distance, cfg.label_position_tolerance)
+    angle_a, angle_b = pose_a.get("angle_deg"), pose_b.get("angle_deg")
+    if angle_a is not None and angle_b is not None:
+        angle_delta = angle_a - (angle_b + 90 * quarter_turns)
+        angle_gap_deg = abs((angle_delta + 90) % 180 - 90)
+        if not barcode and _nearly_square(_label_sides(a, size_a)) and _nearly_square(_label_sides(b, size_b)):
+            # Either edge can be the longest without changing the label's position.
+            angle_gap_deg = min(angle_gap_deg, 90 - angle_gap_deg)
+        parts["angle"] = _gauss(angle_gap_deg, cfg.label_angle_tolerance_deg)
+    return _weighted_score(parts, cfg.label_weights)
 
 
-def _match_labels(a, b, quarter_turns, cfg):
-    from scipy.optimize import linear_sum_assignment
-
-    labels_a, labels_b = a.get("labels", []), b.get("labels", [])
-    if not labels_a or not labels_b:
-        return 0.0, []
-    scores = np.array([[label_similarity(la, lb, quarter_turns, cfg)[0] for lb in labels_b] for la in labels_a])
+def _match_stickers(a, b, turns, cfg, *, barcode=False):
+    if not a or not b:
+        return []
+    scores = np.array([[label_similarity(x, y, turns, cfg, barcode=barcode)[0] for y in b] for x in a])
     rows, cols = linear_sum_assignment(-scores)
-    pairs = [(int(i), int(j), float(scores[i, j])) for i, j in zip(rows, cols) if scores[i, j] >= cfg.min_label_pair]
-    # Divided by the smaller label count: extra labels found on only one sighting (glare, another face
-    # partly visible) do not lower the score. Labels only boost the confidence, never lower it.
-    return sum(score for _, _, score in pairs) / min(len(labels_a), len(labels_b)), pairs
+    return [(int(i), int(j), float(scores[i, j])) for i, j in zip(rows, cols)]
 
 
 def dimensions(observation):
-    """The three dimensions of a sighting, largest first (which one is the height depends on how it lies)."""
-    values = [observation.get(key) for key in ("length_mm", "width_mm", "max_height_mm")]
-    return None if any(not v for v in values) else sorted(values, reverse=True)
+    """Three dimensions in descending order, regardless of which face is up."""
+    values = observation.get("dimensions_mm")
+    if values is None:
+        values = [observation.get("length_mm"), observation.get("width_mm"),
+                  observation.get("height_mm", observation.get("max_height_mm"))]
+    return None if len(values) != 3 or any(not v for v in values) else sorted(values, reverse=True)
 
 
-def _dimension_tolerance(value, cfg):
-    return cfg.dimension_tolerance_mm + cfg.dimension_tolerance_fraction * value
+def _parcel_sides(observation):
+    size = _size(observation, "width_mm")
+    if size is not None:
+        return size
+    dims = dimensions(observation)
+    return dims[:2] if dims is not None else None
 
 
-def _same_face_up(a, b, cfg):
-    height_a, height_b = a.get("max_height_mm"), b.get("max_height_mm")
-    return bool(height_a and height_b and abs(height_a - height_b) <= _dimension_tolerance(max(height_a, height_b), cfg))
-
-
-def compare_identity(a: dict, b: dict, config: CompareConfig | None = None):
-    """Stage 1: barcodes and labels. Returns a dict with
-
-    ``decisive`` (confidence of a shared tracking number, else None), ``rule`` (tracking-number rule or None),
-    ``score`` (label/short-code identity score in [0, 1], or None if there is nothing to compare),
-    ``features``, ``same_face_up``, ``label_pairs`` and ``turn_deg``.
-    """
+def compare_identity(a: dict, b: dict, config: CompareConfig | None = None, *, all_turns=False):
+    """Compare sticker geometry and appearance after the universal gate."""
     cfg = config or CompareConfig()
-    values_a, values_b = _values(a), _values(b)
-    long_a = {v for v in values_a if len(v) >= LONG_BARCODE}
-    long_b = {v for v in values_b if len(v) >= LONG_BARCODE}
-    result = {"decisive": None, "rule": None, "score": None, "features": {}, "same_face_up": False,
-              "label_pairs": [], "turn_deg": 0}
-    if long_a & long_b:
-        result.update(decisive=cfg.barcode_match_confidence, rule=f"same tracking number {sorted(long_a & long_b)[0]}")
+    labels_a, labels_b = [[item for item in p.get("labels", []) if item.get("boundary") != "barcode_only"]
+                          for p in (a, b)]
+    codes_a, codes_b = _codes(a), _codes(b)
+    result = {"score": None, "features": {}, "label_pairs": [], "barcode_pairs": [], "turn_deg": 0}
+    sticker_count = min(len(labels_a), len(labels_b)) + min(len(codes_a), len(codes_b))
+    if not sticker_count:
         return result
-    if long_a and long_b and cfg.conflicting_barcode_factor < 1.0:
-        result["rule"] = "different tracking numbers"
-
-    # Labels describe one face. As they can only raise the confidence, they are compared whenever both
-    # sightings show some: labels on different faces simply do not pair up and give no boost.
-    result["same_face_up"] = _same_face_up(a, b, cfg)
-    if not (a.get("labels") and b.get("labels")):
-        return result
-    features = result["features"]
-    short_a, short_b = values_a - long_a, values_b - long_b
-    if short_a and short_b:
-        features["barcode_values"] = len(short_a & short_b) / len(short_a | short_b)
-    best = (-1.0, [], 0)
-    square = all(p.get("length_mm") and p["width_mm"] / p["length_mm"] > cfg.square_ratio for p in (a, b))
-    for quarter_turns in ((0, 1, 2, 3) if square else (0, 2)):
-        score, pairs = _match_labels(a, b, quarter_turns, cfg)
-        if score > best[0]:
-            best = (score, pairs, quarter_turns)
-    features["labels"] = best[0]
-    active = {name: score for name, score in features.items() if cfg.identity_weights[name] > 0}
-    if active:
-        result.update(score=float(np.average(list(active.values()),
-                                             weights=[cfg.identity_weights[name] for name in active])),
-                      label_pairs=[(i, j, round(s, 3)) for i, j, s in best[1]], turn_deg=90 * best[2])
+    # Passages of one near-square parcel can swap measured length/width, so temporal matching tries every turn.
+    square = all_turns or (_nearly_square(_parcel_sides(a)) and _nearly_square(_parcel_sides(b)))
+    for turns in ((0, 1, 2, 3) if square else (0, 2)):
+        labels = _match_stickers(labels_a, labels_b, turns, cfg)
+        codes = _match_stickers(codes_a, codes_b, turns, cfg, barcode=True)
+        features = {kind: sum(pair[2] for pair in pairs) / len(pairs)
+                    for kind, pairs in (("labels", labels), ("barcodes", codes)) if pairs}
+        score = sum(pair[2] for pair in labels + codes) / sticker_count
+        if result["score"] is None or score > result["score"]:
+            result.update(score=score, features=features, label_pairs=labels, barcode_pairs=codes, turn_deg=turns * 90)
     return result
 
 
 def compare_physical(a: dict, b: dict, config: CompareConfig | None = None):
-    """Stage 2: colour, the three dimensions and volume.
-
-    Returns (score, features, colour delta-E or None).
-    """
+    """Section 8.3, the product of the available weighted Gaussian similarities."""
     cfg = config or CompareConfig()
     features = {}
+    volume_a, volume_b = a.get("volume_cm3"), b.get("volume_cm3")
+    if volume_a is not None and volume_b is not None:
+        features["volume"] = _gauss(_relative_deviation(volume_a, volume_b), cfg.volume_tolerance)
+    features.update(_dimension_similarities(dimensions(a), dimensions(b), cfg.dimension_tolerance_fraction))
     color_delta_e = None
     if a.get("color_lab") is not None and b.get("color_lab") is not None:
         color_delta_e = _delta_e(a["color_lab"], b["color_lab"])
         features["color"] = _gauss(color_delta_e, cfg.color_tolerance)
-    dims_a, dims_b = dimensions(a), dimensions(b)
-    if dims_a and dims_b:
-        errors = [(x - y) / _dimension_tolerance(max(x, y), cfg) for x, y in zip(dims_a, dims_b)]
-        features["dimensions"] = _gauss(float(np.sqrt(np.mean(np.square(errors)))), 1.0)
-    if a.get("volume_cm3") and b.get("volume_cm3"):
-        features["volume"] = _gauss(_log_ratio(a["volume_cm3"], b["volume_cm3"]), cfg.volume_tolerance)
-    features = {name: score for name, score in features.items() if cfg.weights[name] > 0}
-    if not features:
-        return 0.0, features, color_delta_e
-    weights = np.array([cfg.weights[name] for name in features])
-    logs = np.log(np.maximum(list(features.values()), 1e-6))
-    return float(np.exp(np.sum(weights * logs) / weights.sum())), features, color_delta_e
+    score, active = _weighted_score(features, cfg.weights)
+    return score, active, color_delta_e
 
 
-def compare_observations(a: dict, b: dict, config: CompareConfig | None = None):
-    """Confidence in [0, 1] that two parcel sightings are the same package, plus the breakdown.
-
-    Stage 1 (compare_identity): a shared tracking number decides at once. Otherwise stage 2
-    (compare_physical) gives the confidence, raised by matching labels and lowered by the colour veto (and
-    by different tracking numbers if ``conflicting_barcode_factor`` < 1). ``details`` holds ``stage`` ("barcode"/"features"), ``physical``,
-    ``identity`` (the two stage scores), ``features`` (similarity per feature), ``rule`` (the barcode or
-    colour rule that applied, if any), ``same_face_up``, ``label_pairs`` [(label in a, label in b,
-    similarity)] and ``turn_deg`` (the turn of b that fits the labels best).
-    """
+def compare_observations(a: dict, b: dict, config: CompareConfig | None = None, *, all_turns=False):
+    """Run the report's timestamp, decoded barcode, universal and sticker cascade."""
     cfg = config or CompareConfig()
-    identity = compare_identity(a, b, cfg)
-    physical, features, color_delta_e = compare_physical(a, b, cfg)  # also for a barcode match (comparisons.csv)
-    details = {"stage": "features", "physical": round(physical, 3),
-               "identity": None if identity["score"] is None else round(identity["score"], 3),
-               "features": {k: round(v, 3) for k, v in {**features, **identity["features"]}.items()},
-               "rule": identity["rule"], "same_face_up": identity["same_face_up"],
-               "label_pairs": identity["label_pairs"], "turn_deg": identity["turn_deg"]}
-    physical_parts = _physical_contributions(features, physical, cfg, color_delta_e)
-    if identity["decisive"] is not None:
-        details["breakdown"] = {
-            "stage": "1 - barcode", "confidence": round(identity["decisive"], 3),
-            "steps": [{"step": identity["rule"], "change": round(identity["decisive"], 3)}],
-            "physical_features_not_used": {"score": round(physical, 3), "features": physical_parts}}
-        return identity["decisive"], {**details, "stage": "barcode"}
+    details = {"stage": "features", "physical": None, "identity": None, "features": {},
+               "rule": None, "label_pairs": [], "barcode_pairs": [], "turn_deg": 0}
+    confidence = 0.0
+    if cfg.timestamp_gate and a.get("timestamp") and b.get("timestamp"):
+        first, second = (datetime.fromisoformat(p["timestamp"]) for p in (a, b))
+        if (first.utcoffset() is None) == (second.utcoffset() is None):
+            elapsed = abs((first - second).total_seconds())
+            if 8 < elapsed < 100:
+                details.update(stage="timestamp", rule="timestamp before minimum cycle time")
+    if details["rule"] is None:
+        values_a, values_b = _values(a), _values(b)
+        if values_a and values_b:
+            confidence = float(bool(values_a & values_b))
+            details.update(stage="barcode", rule="same decoded barcode" if confidence else "different decoded barcodes")
+    if details["rule"] is not None:
+        details["breakdown"] = {"stage": details["stage"], "confidence": confidence,
+                                "steps": [{"step": details["rule"], "change": confidence}]}
+        return confidence, details
+
+    physical, features, color_delta_e = compare_physical(a, b, cfg)
+    identity = None
+    boost = 0.0
+    if physical < cfg.universal_threshold or not features:
+        confidence = 0.0
+        details["rule"] = "universal confidence below threshold"
+    else:
+        identity = compare_identity(a, b, cfg, all_turns=all_turns)
+        sticker_score = identity["score"] or 0.0
+        boost = (1.0 - physical) * sticker_score
+        confidence = physical + boost
+
+    # Record the calculation in the catalog.
+    details["physical"] = round(physical, 3)
     steps = [{"step": "start", "change": 1.0}]
-    steps += [{"step": f"{name} similarity {part['similarity']:.2f}", "change": -part["points_lost"]}
-              for name, part in physical_parts.items()]
-    confidence = physical
-    if identity["score"] is not None:
-        boost = cfg.label_boost * identity["score"] * (1.0 - physical)
-        confidence += boost
-        steps.append({"step": f"label boost (identity score {identity['score']:.2f}, "
-                              f"{len(identity['label_pairs'])} label pair(s))", "change": round(boost, 3)})
-    rules = [identity["rule"]]
-    if color_delta_e is not None and color_delta_e > cfg.color_veto_delta_e:
-        before = confidence
-        confidence *= cfg.color_veto_factor
-        rules.append(f"different colour (delta-E {color_delta_e:.1f})")
-        steps.append({"step": f"colour veto x{cfg.color_veto_factor} (delta-E {color_delta_e:.1f} > "
-                              f"{cfg.color_veto_delta_e})", "change": round(confidence - before, 3)})
-    if identity["rule"]:  # different tracking numbers
-        before = confidence
-        confidence *= cfg.conflicting_barcode_factor
-        steps.append({"step": f"different tracking numbers x{cfg.conflicting_barcode_factor}",
-                      "change": round(confidence - before, 3)})
-    details["rule"] = "; ".join(filter(None, rules)) or None
-    details["breakdown"] = {
-        "stage": "2 - physical features", "confidence": round(confidence, 3),
-        "physical_score": round(physical, 3), "features": physical_parts,
-        "identity": None if identity["score"] is None else {
-            "score": round(identity["score"], 3), "features": {k: round(v, 3) for k, v in identity["features"].items()},
-            "label_pairs": identity["label_pairs"], "turn_deg": identity["turn_deg"]},
-        "steps": steps}
-    return confidence, details
-
-
-def _physical_contributions(features, physical, cfg, color_delta_e):
-    """How much each physical feature contributes to the physical score.
-
-    The score is a weighted geometric mean, i.e. a product of one factor per feature:
-    ``factor = similarity ** (weight / total weight)``. ``points_lost`` splits the gap (1 - score) over the
-    features in proportion to log(factor), so 1 - sum(points_lost) equals the physical score.
-    """
-    if not features:
-        return {}
-    total = sum(cfg.weights[name] for name in features)
-    logs = {name: cfg.weights[name] / total * np.log(max(value, 1e-6)) for name, value in features.items()}
-    log_sum = sum(logs.values())
+    remaining = 1.0
     parts = {}
     for name, value in features.items():
-        part = {"similarity": round(value, 3), "weight": cfg.weights[name],
-                "weight_share": round(cfg.weights[name] / total, 3), "factor": round(float(np.exp(logs[name])), 3),
-                "points_lost": round((1.0 - physical) * logs[name] / log_sum, 3) if log_sum < 0 else 0.0}
-        if name == "color" and color_delta_e is not None:
-            part["delta_e"] = round(color_delta_e, 1)
-        parts[name] = part
-    return parts
+        weight = cfg.weights[name]
+        factor = value ** weight
+        loss = remaining * (1.0 - factor)
+        remaining *= factor
+        parts[name] = {"similarity": round(value, 3), "weight": weight,
+                       "factor": round(factor, 3), "points_lost": round(loss, 3)}
+        steps.append({"step": f"{name} similarity {value:.2f}", "change": -loss})
+    if "color" in parts:
+        parts["color"]["delta_e"] = round(color_delta_e, 1)
+
+    if identity is None:
+        steps.append({"step": details["rule"], "change": -remaining})
+    else:
+        if identity["score"] is not None:
+            details.update(identity=round(identity["score"], 3), label_pairs=identity["label_pairs"],
+                           barcode_pairs=identity["barcode_pairs"], turn_deg=identity["turn_deg"])
+            steps.append({"step": "sticker boost", "change": boost})
+        features.update(identity["features"])
+    details["features"] = {name: round(value, 3) for name, value in features.items()}
+    details["breakdown"] = {"stage": "universal and sticker features", "confidence": round(confidence, 3),
+                            "physical_score": round(physical, 3), "features": parts,
+                            "identity": identity, "steps": steps}
+    return confidence, details
 
 
 # ---------------------------------------------------------------------------------------- storage
@@ -448,6 +379,7 @@ class Sighting:
 class StoredParcel:
     id: str
     sightings: list = field(default_factory=list)
+    passages: list = field(default_factory=list)
 
     @property
     def barcodes(self):
@@ -470,7 +402,114 @@ class StoredParcel:
             item = asdict(s)
             observation = item.pop("observation")
             sightings.append({**item, "observation": observation})
-        return {"id": self.id, "seen": len(self.sightings), "summary": self.summary(), "sightings": sightings}
+        result = {"id": self.id, "seen": len(self.sightings), "summary": self.summary(), "sightings": sightings}
+        if self.passages:
+            result["passages"] = self.passages
+        return result
+
+
+def _median_available(records, key):
+    values = [record[key] for record in records
+              if record.get(key) is not None and np.isfinite(record[key]).all()]
+    return np.median(values, axis=0).tolist() if values else None
+
+
+def _circular_median(angles, period):
+    values = np.asarray(angles, dtype=float) % period
+    candidates = sorted(set(values.tolist()))
+    return min(candidates, key=lambda value: (
+        float(np.abs((values - value + period / 2) % period - period / 2).sum()), value))
+
+
+def _aggregate_stickers(observations, cfg, *, barcode=False):
+    frames = []
+    anchor = None
+    for observation in observations:
+        items = (_codes(observation) if barcode else
+                 [item for item in observation.get("labels", []) if item.get("boundary") != "barcode_only"])
+        if not items:
+            continue
+        turns = 0 if anchor is None else compare_identity(anchor, observation, cfg, all_turns=True)["turn_deg"] // 90
+        if anchor is None:
+            anchor = observation
+        aligned = deepcopy(items)
+        for item in aligned:
+            pose = item.get("on_parcel") or {}
+            if pose.get("center_uv") is not None:
+                center = np.asarray(pose["center_uv"])
+                for _ in range(turns):
+                    center = np.array([1 - center[1], center[0]])
+                pose["center_uv"] = center.tolist()
+            if pose.get("angle_deg") is not None:
+                pose["angle_deg"] = (pose["angle_deg"] + turns * 90) % 180
+        frames.append(aligned)
+    if not frames:
+        return []
+    # The tracker already proved one parcel, so its stickers are trusted to recur in every frame:
+    # one group per sticker (most common count, ties keep more), every detection assigned without a threshold.
+    counts = {}
+    for items in frames:
+        counts[len(items)] = counts.get(len(items), 0) + 1
+    count = max(counts, key=lambda n: (counts[n], n))
+    seed = next(i for i, items in enumerate(frames) if len(items) == count)
+    groups = [[item] for item in frames[seed]]
+    for i, items in enumerate(frames):
+        if i == seed:
+            continue
+        medians = [_group_median(group, barcode) for group in groups]
+        for g, j, _ in _match_stickers(medians, items, 0, cfg, barcode=barcode):
+            groups[g].append(items[j])
+    return [_group_median(group, barcode) for group in groups]
+
+
+def _group_median(group, barcode):
+    item = {}
+    width_key = "height_mm" if barcode else "width_mm"
+    sizes = [_size(record, width_key) for record in group]
+    sizes = [size for size in sizes if size is not None and np.isfinite(size).all()]
+    if sizes:
+        item["length_mm"], item[width_key] = np.median(sizes, axis=0).tolist()
+    lab = _median_available(group, "paper_lab")
+    if lab is not None and not barcode:
+        item["paper_lab"] = lab
+    poses = [record.get("on_parcel") or {} for record in group]
+    pose = {}
+    center = _median_available(poses, "center_uv")
+    if center is not None:
+        pose["center_uv"] = center
+    angles = [record["angle_deg"] for record in poses
+              if record.get("angle_deg") is not None and np.isfinite(record["angle_deg"])]
+    if angles:
+        square = not barcode and all(
+            _nearly_square(_label_sides(record, _size(record, width_key))) for record in group)
+        period = 90 if square else 180
+        pose["angle_deg"] = _circular_median(angles, period)
+    if pose:
+        item["on_parcel"] = pose
+    if barcode:
+        item["text"] = next((record["text"] for record in group if record.get("text")), None)
+    else:
+        item["barcodes"] = []
+    return item
+
+
+def aggregate_passage(observations, config=None):
+    """Available measurements only; each recurring sticker gets one group, assigned geometrically, never by list index."""
+    cfg = config or CompareConfig()
+    result = {"barcodes": sorted(set().union(*(_values(record) for record in observations)))}
+    dims = [dimensions(record) for record in observations]
+    dims = [value for value in dims if value is not None and np.isfinite(value).all()]
+    if dims:
+        result["dimensions_mm"] = np.median(dims, axis=0).tolist()
+    for key in ("volume_cm3", "color_lab"):
+        value = _median_available(observations, key)
+        if value is not None:
+            result[key] = value
+    result["labels"] = _aggregate_stickers(observations, cfg)
+    codes = _aggregate_stickers(observations, cfg, barcode=True)
+    if codes:
+        result["labels"].append({"boundary": "barcode_only", "barcodes": codes})
+    return result
 
 
 class ParcelCatalog:
@@ -479,6 +518,8 @@ class ParcelCatalog:
     def __init__(self, config: CompareConfig | None = None, max_age_s: float | None = None,
                  temporal: TemporalConfig | None = None):
         self.config = config or CompareConfig()
+        if temporal is not None:
+            self.config = replace(self.config, timestamp_gate=False)
         self.max_age_s = max_age_s  # teammate's parcelMaxAge; None keeps everything
         self.parcels: list[StoredParcel] = []
         self._next_id = 1
@@ -502,9 +543,161 @@ class ParcelCatalog:
                 best = (confidence, details)
         return best
 
+    def replay_temporal(self, records):
+        """Track the entire ordered input, then match each completed passage to all earlier passages."""
+        if self.temporal is None:
+            raise ValueError("Completed-passage replay requires temporal settings")
+        if self.parcels:
+            raise ValueError("Temporal replay requires a fresh catalog")
+        records = list(records)
+        passages = {}
+        seen = set()
+        frames = []
+        recording = None
+        for ordinal, record in enumerate(records):
+            file = str(record["file"])
+            if _same_file_key(file) in seen:
+                continue
+            seen.add(_same_file_key(file))
+            if self.temporal.frame_interval_s is None:
+                current = record.get("run_id")
+                if current is None:
+                    series, _, number = PureWindowsPath(file).stem.rpartition("_")
+                    current = series if series and number.isdigit() else None
+                if recording is not None and current != recording:
+                    self.passage_tracker.finish()
+                    self.passage_tracker.last_timestamp = None
+                recording = current
+            tracked = self.passage_tracker.assign(record["parcels"], file, record.get("timestamp"))
+            frames.append((file, []))
+            for index, (observation, track) in enumerate(zip(record["parcels"], tracked)):
+                now = self.passage_tracker.last_timestamp
+                seconds = now.timestamp() if isinstance(now, datetime) else now.total_seconds()
+                passage = passages.setdefault(track["id"], {
+                    "id": track["id"], "recording": recording if recording is not None else self.passage_tracker.recording,
+                    "start": seconds, "end": seconds, "first_frame": ordinal, "last_frame": ordinal,
+                    "sightings": []})
+                passage.update(end=seconds, last_frame=ordinal)
+                sighting = Sighting(file, index, observation.get("timestamp"), None, "",
+                                    {**deepcopy(observation), "passage": track})
+                passage["sightings"].append(sighting)
+                frames[-1][1].append((passage["id"], sighting))
+        self.passage_tracker.finish()
+        ordered = list(passages.values())
+        for passage in ordered:
+            passage["aggregate"] = aggregate_passage(
+                [s.observation for s in passage["sightings"]], self.config)
+        assignments = {}
+        evidence = {}
+        exclusions = {i: [] for i in range(len(ordered))}
+        members = []  # passage indices per package, in assignment order
+
+        def conflict(a, b):
+            if self.temporal.frame_interval_s is None:
+                overlap = max(a["start"], b["start"]) <= min(a["end"], b["end"])
+            else:
+                overlap = (a["recording"] == b["recording"]
+                           and max(a["first_frame"], b["first_frame"]) <= min(a["last_frame"], b["last_frame"]))
+            if overlap:
+                return "overlapping passages"
+            if self.temporal.min_lap_s and abs(a["start"] - b["start"]) < self.temporal.min_lap_s:
+                return "temporal exclusion: passage before minimum lap time"
+            return None
+
+        while len(assignments) < len(ordered):
+            # A batch is every waiting passage on the belt when the next one completes; all
+            # passages that ended before a batch member started are already assigned.
+            end = min(p["last_frame"] for i, p in enumerate(ordered) if i not in assignments)
+            batch = [i for i, p in enumerate(ordered) if i not in assignments and p["first_frame"] <= end]
+            scores = np.zeros((len(batch), len(members)))
+            eligible = np.zeros(scores.shape, dtype=bool)
+            for row, i in enumerate(batch):
+                passage = ordered[i]
+                for j, owned in enumerate(members):
+                    blocked = next(((k, rule) for k in owned if (rule := conflict(passage, ordered[k]))), None)
+                    if blocked is not None:
+                        exclusions[i].append({"package": f"PKG-{j + 1:03d}", "rule": blocked[1],
+                                              "elapsed_s": passage["start"] - ordered[blocked[0]]["start"]})
+                        continue
+                    best = None
+                    for k in owned:
+                        if ordered[k]["last_frame"] >= passage["first_frame"]:
+                            continue
+                        score, details = compare_observations(passage["aggregate"], ordered[k]["aggregate"],
+                                                              self.config, all_turns=True)
+                        if best is None or score > best[0]:
+                            best = (score, details, k)
+                    if best is None:
+                        continue
+                    evidence[i, j] = best
+                    scores[row, j] = best[0]
+                    eligible[row, j] = best[0] >= self.config.match_threshold
+            if members:
+                for row, j in zip(*linear_sum_assignment(np.where(eligible, scores, 0), maximize=True)):
+                    if eligible[row, j]:
+                        assignments[batch[row]] = j
+            for i in batch:
+                if i not in assignments:
+                    assignments[i] = len(members)
+                    members.append([])
+                members[assignments[i]].append(i)
+        self.parcels = [StoredParcel(f"PKG-{j + 1:03d}") for j in range(len(members))]
+        self._next_id = len(self.parcels) + 1
+        for i, passage in enumerate(ordered):
+            j = assignments[i]
+            stored = self.parcels[j]
+            description = {key: value for key, value in passage.items() if key != "sightings"}
+            description["sighting_count"] = len(passage["sightings"])
+            stored.passages.append(deepcopy(description))
+            if i == members[j][0]:
+                compared = None
+                confidence, reason, details = None, "new package (no earlier passage matched)", {}
+            else:
+                confidence, details, k = evidence[i, j]
+                compared = ordered[k]
+                reason = details["rule"] or self._strongest(details)
+                alternatives = [(score, other) for (index, other), (score, _, _) in evidence.items()
+                                if index == i and other != j]
+                if alternatives and confidence - max(alternatives)[0] < self.config.ambiguity_margin:
+                    reason += f" (ambiguous: PKG-{max(alternatives)[1] + 1:03d} scored {max(alternatives)[0]:.2f})"
+            rejected = list(exclusions[i])
+            for other, owner in assignments.items():
+                if other != i and owner == j and conflict(passage, ordered[other]):
+                    raise RuntimeError("Conflicting passages assigned the same package")
+            # Include exclusions against later returns too, without changing the recorded evidence.
+            for (index, owner), (score, _, _) in evidence.items():
+                if index != i or score < self.config.match_threshold:
+                    continue
+                for other, assigned in assignments.items():
+                    rule = conflict(passage, ordered[other]) if other != i and assigned == owner else None
+                    if rule and not any(item["package"] == self.parcels[owner].id for item in rejected):
+                        rejected.append({"package": self.parcels[owner].id, "rule": rule,
+                                         "elapsed_s": abs(passage["start"] - ordered[other]["start"])})
+            breakdown = {"package": stored.id,
+                         "compared_with_passage": None if compared is None else compared["id"],
+                         "passage": deepcopy(description),
+                         "compared_aggregate": None if compared is None else deepcopy(compared["aggregate"]),
+                         "appearance": details.get("breakdown"), "temporal_exclusions": rejected,
+                         "assignment": "new package" if compared is None else "best earlier passage match",
+                         "candidates": [{"package": self.parcels[owner].id, "confidence": score,
+                                         "compared_with_passage": ordered[k]["id"],
+                                         "breakdown": candidate["breakdown"]}
+                                        for (index, owner), (score, candidate, k) in evidence.items() if index == i]}
+            for sighting in passage["sightings"]:
+                sighting.confidence = None if confidence is None else round(confidence, 3)
+                sighting.reason = reason
+                sighting.breakdown = deepcopy(breakdown)
+                stored.sightings.append(sighting)
+            self.passage_packages[passage["id"]] = stored.id
+        return [(file, [(self.passage_packages[key], sighting) for key, sighting in sightings])
+                for file, sightings in frames]
+
     def add_frame(self, file, observations: list[dict], diagnostics=None):
         """Add all parcels of one frame. Returns [(package id, confidence or None, reason)] per parcel."""
         from scipy.optimize import linear_sum_assignment
+
+        if self.temporal is not None:
+            raise ValueError("Temporal matching is deferred; use replay_temporal with the complete ordered input")
 
         file = str(file)
         if _same_file_key(file) in self.files:  # re-running on the same captures must not create duplicates
@@ -515,47 +708,12 @@ class ParcelCatalog:
                                    explanation="This frame is already present in the in-memory replay history.",
                                    frame=file)
             return results
-        if self.passage_tracker is not None:
-            passages = self.passage_tracker.assign(observations)
-            observations = [{**observation, "passage": passage}
-                            for observation, passage in zip(observations, passages)]
         self.last_temporal_exclusions = []
-        continuing_owners = {self.passage_packages[observation["passage"]["id"]]: i
-                             for i, observation in enumerate(observations)
-                             if self.temporal is not None
-                             and observation["passage"]["id"] in self.passage_packages}
         scores = np.zeros((len(observations), len(self.parcels)))
         details = {}
         for i, observation in enumerate(observations):
             for j, stored in enumerate(self.parcels):
                 scores[i, j], details[i, j] = self.compare(observation, stored)
-                if self.temporal is not None:
-                    passage = observation["passage"]
-                    continuing = self.passage_packages.get(passage["id"])
-                    starts = [s.observation.get("passage", {}).get("started") for s in stored.sightings]
-                    starts = [datetime.fromisoformat(stamp) for stamp in starts if stamp]
-                    if not starts:
-                        raise ValueError("Temporal matching cannot extend a catalog without passage history")
-                    elapsed = (datetime.fromisoformat(passage["started"]) - max(starts)).total_seconds()
-                    rule = None
-                    holder = continuing_owners.get(stored.id)
-                    if holder is not None and holder != i:
-                        scores[i, j] = 0.0
-                        rule = "different active passage"
-                    elif continuing is not None:
-                        scores[i, j] = 1.0 if continuing == stored.id else 0.0
-                        rule = "continuous passage" if continuing == stored.id else "different active passage"
-                    elif elapsed < self.temporal.min_lap_s:
-                        scores[i, j] = 0.0
-                        rule = "temporal exclusion: passage before minimum lap time"
-                        self.last_temporal_exclusions.append({"parcel_index": i, "package": stored.id,
-                                                              "elapsed_s": elapsed})
-                    if rule is not None:
-                        details[i, j]["rule"] = rule
-                        details[i, j]["temporal"] = {"elapsed_s": elapsed, **passage}
-                        details[i, j]["breakdown"] = {"package": stored.id, "rule": rule,
-                                                     "confidence": float(scores[i, j]),
-                                                     "appearance": details[i, j]["breakdown"]}
         matched = {}
         if scores.size:
             # Only scores above the threshold take part, so a sub-threshold pairing never costs a real match.
@@ -594,8 +752,6 @@ class ParcelCatalog:
             stored.sightings.append(Sighting(file, i, observation.get("timestamp"),
                                              None if confidence is None else round(confidence, 3), reason, observation,
                                              breakdown))
-            if self.temporal is not None:
-                self.passage_packages[observation["passage"]["id"]] = stored.id
             results.append((stored.id, confidence, reason))
         self.remove_old_parcels()
         if diagnostics is not None and diagnostics.wants("matching"):
@@ -667,7 +823,7 @@ class ParcelCatalog:
     def iter_comparison_rows(self):
         """Yield every sighting pair in report order without retaining the quadratic report."""
         items = [(p.id, s) for p in self.parcels for s in p.sightings]
-        names = list(self.config.weights) + list(self.config.identity_weights)
+        names = list(self.config.weights) + ["labels", "barcodes"]
         for x in range(len(items)):
             for y in range(x + 1, len(items)):
                 (id_a, a), (id_b, b) = items[x], items[y]
@@ -676,7 +832,7 @@ class ParcelCatalog:
                     "sighting_a": f"{short_name(a.file)}/P{a.parcel_index}", "package_a": id_a,
                     "sighting_b": f"{short_name(b.file)}/P{b.parcel_index}", "package_b": id_b,
                     "same_package": id_a == id_b, "same_frame": a.file == b.file,
-                    "confidence": round(confidence, 3), "stage": details["stage"], "physical": details["physical"],
+                    "confidence": round(confidence, 3), "stage": details["stage"], "physical": details["physical"] if details["physical"] is not None else "",
                     "identity": "" if details["identity"] is None else details["identity"],
                     "rule": details["rule"] or "",
                     **{name: details["features"].get(name, "") for name in names},
@@ -824,6 +980,8 @@ class Dataset:
     conveyor_transform: Path | None
     output_dir: Path
     results_root: Path
+    compare: CompareConfig = field(default_factory=CompareConfig)
+    temporal: TemporalConfig | None = None
 
 
 def load_datasets(manifest=DEFAULT_MANIFEST):
@@ -844,9 +1002,13 @@ def load_datasets(manifest=DEFAULT_MANIFEST):
             raise ValueError(f"Dataset {name!r} in {manifest} has no 'input' folder")
         root = path(merged.get("results_root", "Results-Catalog"))
         speed = merged.get("speed_mm_s", 0)
+        temporal = TemporalConfig(**merged["temporal"]) if merged.get("temporal") else None
+        if temporal is None and manifest.resolve() == DEFAULT_MANIFEST and name == LABEL_UP_NAME:
+            temporal = LABEL_UP_TRACKING
         datasets[name] = Dataset(name, path(merged["input"]), None if speed is None else float(speed),
                                  path(merged.get("empty_conveyor")), path(merged.get("conveyor_transform")),
-                                 root / name, root)
+                                 root / name, root, CompareConfig(**merged.get("compare", {})),
+                                 temporal)
     return datasets
 
 
@@ -888,7 +1050,9 @@ def _check_dataset(dataset):
         raise ValueError(f"Dataset {dataset.name!r} has no empty_conveyor; {record}")
     if not dataset.empty_conveyor.exists():
         raise ValueError(f"Empty-conveyor capture not found: {dataset.empty_conveyor}; {record}")
-    if dataset.speed_mm_s and (dataset.conveyor_transform is None or not dataset.conveyor_transform.is_file()):
+    if dataset.speed_mm_s and dataset.conveyor_transform is None:
+        raise ValueError(f"Dataset {dataset.name!r} needs a conveyor transform for motion correction")
+    if dataset.conveyor_transform is not None and not dataset.conveyor_transform.is_file():
         raise ValueError(f"Conveyor transform not found: {dataset.conveyor_transform}")
     frames = sorted(dataset.input.glob("*.zdf"))
     if not frames:
@@ -923,6 +1087,11 @@ def run_dataset(dataset, config: CompareConfig | None = None, max_age_s: float |
     from parcel_pipeline import StageTimings, main as pipeline_main
 
     frames = _check_dataset(dataset)
+    if dataset.temporal is not None:
+        if not np.isclose(np.linalg.norm(dataset.temporal.velocity_plane_mm_s), dataset.speed_mm_s, rtol=0.05):
+            raise ValueError("Tracking calibration must agree with belt speed within 5%")
+        if max_age_s is not None:
+            raise ValueError("Passage tracking requires the full catalog. Omit --max-age.")
     out = dataset.output_dir
     clean_output_dir(out, dataset.results_root)
     started = datetime.now()
@@ -932,18 +1101,24 @@ def run_dataset(dataset, config: CompareConfig | None = None, max_age_s: float |
     pipeline_args = _pipeline_arguments([dataset.input], out, dataset.empty_conveyor, timings, workers, image_every,
                                         extra)
     if dataset.speed_mm_s:
-        pipeline_args += ["--speed", str(dataset.speed_mm_s), "--conveyor-transform", str(dataset.conveyor_transform)]
+        pipeline_args += ["--speed", str(dataset.speed_mm_s)]
+    if dataset.conveyor_transform is not None:
+        pipeline_args += ["--conveyor-transform", str(dataset.conveyor_transform)]
+    if dataset.temporal is not None and dataset.temporal.frame_interval_s is None:
+        pipeline_args.append("--track-positions")
     code = pipeline_main(pipeline_args)
     if code:
         raise RuntimeError(f"parcel_pipeline exited with code {code}")
 
-    catalog = ParcelCatalog(config, max_age_s)  # never extends an earlier run
+    catalog = ParcelCatalog(config or dataset.compare, max_age_s, temporal=dataset.temporal)
     print("\nMatching against the catalog:")
     with measured.measure("catalog_matching"):
-        for file, parcels in frames_from_features(results):
-            print(Path(file).name)
-            for index, (package, confidence, reason) in enumerate(catalog.add_frame(file, parcels)):
-                print(f"  P{index} -> {package}: {reason}" + ("" if confidence is None else f" [{confidence:.2f}]"))
+        frames = list(frames_from_features(results))
+        if catalog.temporal is not None:
+            catalog.replay_temporal({"file": file, "parcels": parcels} for file, parcels in frames)
+        else:
+            for file, parcels in frames:
+                catalog.add_frame(file, parcels)
     with measured.measure("save_catalog"):
         catalog.save(out / "parcel_catalog.json")
     overview = catalog.write_outputs(out, timings=measured, comparisons=comparisons)
@@ -958,13 +1133,15 @@ def run_dataset(dataset, config: CompareConfig | None = None, max_age_s: float |
         "comparisons": comparisons,
         "overview_pages": [path.name for path in overview],
         "color_correction": bool(dataset.speed_mm_s),
-        "conveyor_transform": str(dataset.conveyor_transform) if dataset.speed_mm_s else None,
+        "conveyor_transform": str(dataset.conveyor_transform) if dataset.conveyor_transform is not None else None,
         "empty_conveyor": str(dataset.empty_conveyor),
         "started": started.isoformat(timespec="seconds"),
         "finished": datetime.now().isoformat(timespec="seconds"),
         "packages": len(catalog.parcels),
         "barcodes": len({code for parcel in catalog.parcels for code in parcel.barcodes}),
     }
+    if dataset.temporal is not None:
+        info["temporal"] = dataset.temporal.to_dict()
     if extra:
         info["pipeline_options"] = list(extra)
     if timings:
@@ -1002,7 +1179,7 @@ def list_datasets(datasets):
         extras = []
         if dataset.empty_conveyor is None or not dataset.empty_conveyor.exists():
             extras.append("EMPTY BELT MISSING")
-        if dataset.speed_mm_s and dataset.conveyor_transform is not None:
+        if dataset.conveyor_transform is not None:
             extras.append(dataset.conveyor_transform.name)
         frames = len(list(dataset.input.glob("*.zdf"))) if dataset.input.is_dir() else "missing"
         speed = "UNKNOWN" if dataset.speed_mm_s is None else f"{dataset.speed_mm_s:g}"
@@ -1035,6 +1212,8 @@ See README.md for workflows and PIPELINE_README.md for detection details.""",
                              "delete and rebuild each dataset's results folder")
     source.add_argument("--all", action="store_true", help="Run every dataset in the manifest, one after another")
     source.add_argument("--list-datasets", action="store_true", help="Show the datasets in the manifest")
+    parser.add_argument("--preset", metavar="NAME",
+                        help="Use a manifest dataset's matching and tracking settings with --features")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST,
                         help="Dataset manifest (default: datasets.json beside this script)")
     parser.add_argument("--empty-conveyor", type=Path,
@@ -1046,7 +1225,8 @@ See README.md for workflows and PIPELINE_README.md for detection details.""",
                         help="Catalog JSON for --input/--features (default: parcel_catalog.json in --output-dir)")
     parser.add_argument("--reset", action="store_true",
                         help="Start a fresh catalog for --input/--features instead of extending an existing one")
-    parser.add_argument("--threshold", type=float, help="Match confidence threshold (default: 0.90)")
+    parser.add_argument("--threshold", type=float,
+                        help=f"Match confidence threshold (default: {CompareConfig.match_threshold})")
     parser.add_argument("--max-age", type=float, help="Forget packages not seen for this many seconds")
     parser.add_argument("--timings", action="store_true",
                         help="Save stage statistics (dataset run_info.json, otherwise timings.json in --output-dir)")
@@ -1081,14 +1261,31 @@ See README.md for workflows and PIPELINE_README.md for detection details.""",
         parser.error("--input requires --empty-conveyor (an empty-belt capture from the same camera placement)")
     if args.workers != 1 and (args.features or args.list_datasets):
         parser.error("--workers requires --input, --dataset or --all")
+    if args.preset and (not args.features or args.max_age is not None):
+        parser.error("--preset requires --features and a full catalog without --max-age")
     if args.catalog is None:
         args.catalog = args.output_dir / "parcel_catalog.json"
     return args
 
 
+def _label_up_features(path):
+    """Recognise the original camera setup even if features.jsonl was copied elsewhere."""
+    with path.open(encoding="utf-8") as stream:
+        first = next((json.loads(line) for line in stream if line.strip()), None)
+    if first is None:
+        return False
+    # Saved capture paths may use Windows separators on a different replay host.
+    folder = PureWindowsPath(first["file"]).parent.name
+    return folder.casefold() == LABEL_UP_FOLDER.casefold() or (
+        not folder and path.parent.name.casefold() == LABEL_UP_NAME.casefold())
+
+
 def main(argv=None):
     args = parse_arguments(argv)
-    config = CompareConfig()
+    label_up_preset = args.manifest == DEFAULT_MANIFEST and (args.preset or "").casefold() in (
+        LABEL_UP_NAME.casefold(), LABEL_UP_FOLDER.casefold())
+    preset = find_dataset(load_datasets(args.manifest), args.preset) if args.preset and not label_up_preset else None
+    config = preset.compare if preset else CompareConfig()
     if args.threshold is not None:
         config.match_threshold = args.threshold
     if args.dataset or args.all or args.list_datasets:
@@ -1102,17 +1299,27 @@ def main(argv=None):
             print(error, file=sys.stderr)
             return 2
         unique = list({dataset.name: dataset for dataset in selected}.values())
-        return run_datasets(unique, config, args.max_age, timings=args.timings, workers=args.workers,
+        if args.threshold is not None:
+            for dataset in unique:
+                dataset.compare.match_threshold = args.threshold
+        return run_datasets(unique, max_age_s=args.max_age, timings=args.timings, workers=args.workers,
                             image_every=args.image_every, comparisons=not args.no_comparisons,
                             extra=_forwarded_arguments(args))
     from parcel_pipeline import StageTimings
 
+    temporal = preset.temporal if preset else None
+    if label_up_preset or (args.features and not args.preset and args.manifest == DEFAULT_MANIFEST
+                           and args.max_age is None and all(_label_up_features(path) for path in args.features)):
+        temporal = LABEL_UP_TRACKING
+        print("Label Up test 2: tracking by frame number and image centre")
     measured = StageTimings(args.timings)
     if args.catalog.exists() and not args.reset:
+        if preset or temporal:
+            raise ValueError("Replay tracked features or a preset into a fresh output directory or use --reset")
         catalog = ParcelCatalog.load(args.catalog, config)
         print(f"Extending {args.catalog} ({len(catalog.parcels)} package(s))")
     else:
-        catalog = ParcelCatalog(config)
+        catalog = ParcelCatalog(config, temporal=temporal)
     if args.max_age is not None:
         catalog.max_age_s = args.max_age
 
@@ -1131,13 +1338,19 @@ def main(argv=None):
         results.unlink(missing_ok=True)  # the pipeline appends; this run re-analyses every input
         pipeline_args = _pipeline_arguments(args.input, args.output_dir, args.empty_conveyor, args.timings,
                                             args.workers, args.image_every, _forwarded_arguments(args))
+        if temporal is not None and temporal.frame_interval_s is None:
+            pipeline_args.append("--track-positions")
         code = pipeline_main(pipeline_args)
         if code:
             return code
         feature_files = [results]
     print("\nMatching against the catalog:")
-    for path in feature_files:
-        for file, parcels in frames_from_features(path):
+    frames = [(file, parcels) for path in feature_files for file, parcels in frames_from_features(path)]
+    if temporal is not None:
+        with measured.measure("catalog_matching"):
+            catalog.replay_temporal({"file": file, "parcels": parcels} for file, parcels in frames)
+    else:
+        for file, parcels in frames:
             print(Path(file).name)
             add(file, parcels)
     with measured.measure("save_catalog"):

@@ -12,13 +12,14 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from parcel_catalog import (CompareConfig, ParcelCatalog, clean_output_dir, compare_observations, find_dataset,
-                            label_similarity, list_datasets, load_datasets, main, parse_arguments, run_dataset,
+from parcel_catalog import (CompareConfig, ParcelCatalog, clean_output_dir, compare_identity, compare_observations,
+                            find_dataset,
+                            aggregate_passage, label_similarity, list_datasets, load_datasets, main, parse_arguments, run_dataset,
                             run_datasets)
 
 
-def label(along, across, angle=0.0, size=(100.0, 70.0), lab=(240.0, 128.0, 128.0), texts=(), dhash="0f0f0f0f0f0f0f0f"):
-    return {"length_mm": size[0], "width_mm": size[1], "paper_lab": list(lab), "dhash": dhash, "dhash_180": dhash,
+def label(along, across, angle=0.0, size=(100.0, 70.0), lab=(240.0, 128.0, 128.0), texts=()):
+    return {"length_mm": size[0], "width_mm": size[1], "paper_lab": list(lab),
             "texts": list(texts), "barcodes": [{"text": t} for t in texts],
             "on_parcel": {"center_uv": [0.5 + along / 400, 0.5 + across / 250], "angle_deg": angle}}
 
@@ -37,6 +38,132 @@ def turned_180(observation):
     return turned
 
 
+def test_passage_medians_associate_labels_and_keep_missing_evidence_missing():
+    observations = [parcel([label(80, 40, 179), label(-100, -50, 90, (60, 60))]),
+                    parcel([label(-100, -50, 0, (60, 60)), label(80, 40, 1)], length=410),
+                    parcel([label(80, 40, 0)], length=900)]
+    observations[0]["barcodes"] = ["A"]
+    observations[1]["barcodes"] = ["B", "A"]
+    observations[1]["color_lab"] = [200, 128, 128]
+    observations[2]["color_lab"] = [100, 128, 128]
+    original = copy.deepcopy(observations)
+    aggregate = aggregate_passage(observations + [{}])
+    assert aggregate["dimensions_mm"] == [410, 250, 60]
+    assert aggregate["volume_cm3"] == 6150
+    assert aggregate["color_lab"] == [150, 128, 128]
+    assert aggregate["barcodes"] == ["A", "B"]
+    assert len(aggregate["labels"]) == 2
+    assert aggregate["labels"][0]["on_parcel"]["angle_deg"] == 0
+    assert aggregate["labels"][1]["on_parcel"]["angle_deg"] == 0
+    assert aggregate["labels"][0]["on_parcel"]["center_uv"] == [0.7, 0.66]
+    assert observations == original
+    assert aggregate_passage([{}]) == {"barcodes": [], "labels": []}
+
+
+def test_passage_label_groups_follow_running_median_and_any_quarter_turn():
+    cfg = CompareConfig(match_threshold=0.9, label_size_tolerance=0.1)
+    # Each width is close to the group's median, but 108 is far from the first 100.
+    drifting = [parcel([label(0, 0, size=(150, width))]) for width in (100, 104, 104, 108)]
+    assert len(aggregate_passage(drifting, cfg)["labels"]) == 1
+
+    def frame(sides, big, small):
+        return {"dimensions_mm": [*sides, 50], "labels": [
+            {"length_mm": 157, "width_mm": 112, "on_parcel": {"center_uv": big[0], "angle_deg": big[1]}},
+            {"length_mm": 68, "width_mm": 40, "on_parcel": {"center_uv": small[0], "angle_deg": small[1]}}]}
+    # A near-square parcel whose measured length/width swap: the second frame is the first turned 90 degrees.
+    square = frame((330, 304), ([0.6, 0.6], 91), ([0.3, 0.3], 77))
+    swapped = frame((400, 330), ([0.6, 0.4], 1), ([0.3, 0.7], 167))
+    assert len(aggregate_passage([square, square, swapped, swapped], cfg)["labels"]) == 2
+    assert compare_identity(aggregate_passage([square], cfg), aggregate_passage([swapped], cfg),
+                            cfg, all_turns=True)["turn_deg"] == 90
+
+
+def test_passage_trusts_recurring_labels_one_group_per_label():
+    cfg = CompareConfig(match_threshold=0.9, label_size_tolerance=0.1)
+    small = label(-100, -50, size=(68, 40))
+    # Width noise scores well below the match threshold, yet tracking says these are the same two labels.
+    frames = [parcel([label(80, 40, size=(157, width)), small]) for width in (113, 124, 113, 124, 118)]
+    frames.append(parcel([small, label(80, 40, size=(157, 118)), label(0, 0, size=(30, 20))]))
+    groups = aggregate_passage(frames, cfg)["labels"]
+    assert sorted((g["length_mm"], g["width_mm"]) for g in groups) == [(68, 40), (157, 118)]
+
+    # Frames without labels are the majority here, but must not decide the group count.
+    missed = [parcel([]), parcel([small]), parcel([]), parcel([small]), parcel([])]
+    assert len(aggregate_passage(missed, cfg)["labels"]) == 1
+    tie = [parcel([small]), parcel([small]), parcel([small, label(80, 40)]), parcel([small, label(80, 40)])]
+    assert len(aggregate_passage(tie, cfg)["labels"]) == 2
+
+
+def test_passage_keeps_barcode_only_geometry_separate_from_real_labels():
+    codes = [{"text": text, "length_mm": length, "height_mm": 10,
+              "on_parcel": {"center_uv": [0.3, 0.6], "angle_deg": angle}}
+             for text, length, angle in (("A", 20, 179), ("B", 20.2, 1), ("A", 20.1, 0))]
+    result = aggregate_passage([{"labels": [{"boundary": "barcode_only", "barcodes": [code]}]}
+                                for code in codes])
+    assert result["barcodes"] == ["A", "B"]
+    assert len(result["labels"]) == 1
+    assert result["labels"][0]["boundary"] == "barcode_only"
+    barcode = result["labels"][0]["barcodes"][0]
+    assert barcode["length_mm"] == 20.1
+    assert barcode["on_parcel"]["angle_deg"] == 0
+
+
+def test_completed_passage_majority_and_match_through_any_earlier_passage():
+    temporal = load_datasets()["FastSpeed-MainDataV2"].temporal
+    catalog = ParcelCatalog(temporal=temporal)
+    frames = []
+    for series, colors, codes in (("a", [100, 100, 100], [["A"]] * 3),
+                                 ("b", [220, 100, 100], [["A", "B"]] * 3),
+                                 ("c", [100], [["B"]])):
+        for index, (color, values) in enumerate(zip(colors, codes), start=1):
+            frames.append({"file": f"{series}_{index}.zdf", "parcels": [{
+                "image_bbox_px": [-index, index * 101, 100, 100], "color_lab": [color, 128, 128],
+                "barcodes": values}]})
+    original = copy.deepcopy(frames)
+    finalized = catalog.replay_temporal(frames + [frames[-1]])
+    # "c" shares no barcode with the first passage, only with the second one.
+    assert [items[0][0] for _, items in finalized] == ["PKG-001"] * 7
+    first = catalog.parcels[0]
+    assert first.passages[1]["aggregate"]["color_lab"] == [100, 128, 128]
+    assert first.sightings[-1].breakdown["compared_with_passage"] == first.passages[1]["id"]
+    assert first.barcodes == ["A", "B"]
+    assert len(first.sightings) == 7
+    assert frames == original
+    assert not catalog.passage_tracker.tracks
+
+
+def test_joint_interval_assignment_allows_nonoverlapping_recurrence():
+    temporal = load_datasets()["FastSpeed-MainDataV2"].temporal
+    catalog = ParcelCatalog(temporal=temporal)
+    def obs(x, y=0, color=100):
+        return {"image_bbox_px": [x, y, 100, 100], "color_lab": [color, 128, 128]}
+    finalized = catalog.replay_temporal([
+        {"file": "a_1.zdf", "parcels": [obs(0)]},
+        {"file": "b_1.zdf", "parcels": [obs(0, color=103)]},
+        {"file": "b_2.zdf", "parcels": [obs(-1, 101, 103), obs(600)]},
+        {"file": "b_10.zdf", "parcels": []},
+        {"file": "b_11.zdf", "parcels": [obs(0)]}])
+    assert finalized[1][1][0][0] != finalized[2][1][1][0]
+    # The stronger concurrent candidate gets the original ID, not the first completed one.
+    assert finalized[2][1][1][0] == "PKG-001"
+    assert finalized[-1][1][0][0] == "PKG-001"
+    assert sum(len(p.sightings) for p in catalog.parcels) == 5
+
+
+def test_temporal_matching_never_uses_a_later_arbitrary_sighting():
+    temporal = load_datasets()["FastSpeed-MainDataV2"].temporal
+    catalog = ParcelCatalog(temporal=temporal)
+    frames = []
+    for series, lengths in (("a", [400]), ("b", [450, 400, 400]), ("c", [450])):
+        for frame, length in enumerate(lengths, start=1):
+            frames.append({"file": f"{series}_{frame}.zdf", "parcels": [{
+                **parcel([], length=length), "image_bbox_px": [-frame, frame * 101, 100, 100]}]})
+    finalized = catalog.replay_temporal(frames)
+    assert [items[0][0] for _, items in finalized] == ["PKG-001"] * 4 + ["PKG-002"]
+    assert catalog.parcels[0].passages[0]["aggregate"]["dimensions_mm"] == [400, 250, 60]
+    assert catalog.parcels[0].passages[1]["aggregate"]["dimensions_mm"] == [400, 250, 60]
+
+
 class CompareTest(unittest.TestCase):
     def test_turned_parcel_matches_but_label_in_another_corner_does_not(self):
         a = parcel([label(80, 40), label(-120, -60, 90, (60, 60), (200, 120, 190))])
@@ -48,56 +175,88 @@ class CompareTest(unittest.TestCase):
         moved_score = compare_observations(a, moved)[1]["features"]["labels"]
         self.assertLess(moved_score, matched_score)
 
-    def test_tracking_numbers_decide_but_short_sort_codes_do_not(self):
-        a = parcel([label(0, 0, texts=["12345678901234567890"])])
-        other_size = parcel([label(0, 0, texts=["12345678901234567890"])], length=250, width=200)
-        self.assertEqual(compare_observations(a, other_size)[0], 1.0)
-        self.assertEqual(compare_observations(a, other_size)[1]["stage"], "barcode")
-        # different tracking numbers do not decide: the physical features do
-        same_body = parcel([label(0, 0, texts=["12345678901234567891"])])
-        confidence, details = compare_observations(a, same_body)
-        self.assertEqual(details["stage"], "features")
-        self.assertGreaterEqual(confidence, details["physical"])
-        self.assertGreater(confidence, 0.95)
-        self.assertLess(compare_observations(a, parcel([label(0, 0, texts=["12345678901234567891"])],
-                                                       length=250, width=200))[0], 0.7)
-        strict = CompareConfig(conflicting_barcode_factor=0.1)
-        self.assertLess(compare_observations(a, same_body, strict)[0], 0.15)
-        small = parcel([label(0, 0, texts=["BG1"])], length=310, width=220, height=23)
-        big = parcel([label(0, 0, texts=["BG1"])], length=455, width=364, height=78)
-        self.assertLess(compare_observations(small, big)[0], 0.8)
+    def test_quarter_turn_matches_nearly_square_parcel(self):
+        for width, expected_turn, expected_score in ((285.0, 90, 1.0), (200.0, 0, 0.0)):
+            with self.subTest(width=width):
+                a = parcel([label(80, 40)], length=300, width=width)
+                b = copy.deepcopy(a)
+                a["dimensions_mm"] = [a.pop("length_mm"), a.pop("width_mm"), a.pop("max_height_mm")]
+                u, v = a["labels"][0]["on_parcel"]["center_uv"]
+                b["labels"][0]["on_parcel"] = {"center_uv": [v, 1.0 - u], "angle_deg": -90.0}
+                _, details = compare_observations(a, b)
+                self.assertEqual(details["turn_deg"], expected_turn)
+                self.assertEqual(details["features"]["labels"], expected_score)
+
+    def test_nearly_square_label_can_switch_axes_without_moving(self):
+        for width, expected_angle_gap in ((98.0, 3), (70.0, 87)):
+            with self.subTest(width=width):
+                a = label(80, 40, angle=87)
+                b = label(80, 40, angle=0)
+                for item in (a, b):
+                    item["corners_px"] = [[0, 0], [100, 0], [100, width], [0, width]]
+                _, parts = label_similarity(a, b)
+                self.assertEqual(parts["position"], 1.0)
+                self.assertAlmostEqual(parts["angle"], np.exp(-0.5 * (expected_angle_gap / 9.48) ** 2))
+
+    def test_timestamp_precedes_decoded_barcode(self):
+        a = dict(parcel([]), timestamp="2026-01-01T12:00:00", barcodes=["PKG"])
+        b = dict(a, timestamp="2026-01-01T12:00:09")
+        self.assertEqual(compare_observations(a, b)[1]["stage"], "barcode")
+        cfg = CompareConfig(timestamp_gate=True)
+        self.assertEqual(compare_observations(a, b, cfg)[1]["stage"], "timestamp")
+        self.assertEqual(compare_observations(a, b, cfg)[0], 0.0)
+        for timestamp in ("2026-01-01T12:00:08", "2026-01-01T12:01:40"):
+            b["timestamp"] = timestamp
+            self.assertEqual(compare_observations(a, b, cfg)[0], 1.0)
+
+    def test_two_decoded_barcodes_decide_match_or_rejection(self):
+        a = parcel([label(0, 0, texts=["PKG-A"])])
+        same = parcel([label(0, 0, texts=["PKG-A"])], length=250)
+        different = parcel([label(0, 0, texts=["PKG-B"])])
+        missing = parcel([])
+        self.assertEqual(compare_observations(a, same)[0], 1.0)
+        self.assertEqual(compare_observations(a, different)[0], 0.0)
+        for b in (same, different):
+            self.assertEqual(compare_observations(a, b)[1]["stage"], "barcode")
+        self.assertEqual(compare_observations(a, missing)[1]["stage"], "features")
 
     def test_upright_parcel_matches_it_lying_down_and_hidden_labels_do_not_count(self):
         lying = parcel([label(80, 40), label(-100, 0)], length=400, width=250, height=60)
         upright = parcel([], length=250, width=60, height=400)  # stood on its end, labels out of sight
         confidence, details = compare_observations(lying, upright)
         self.assertGreater(confidence, 0.95)
-        self.assertEqual((details["stage"], details["same_face_up"]), ("features", False))
+        self.assertEqual(details["stage"], "features")
         self.assertNotIn("labels", details["features"])
         self.assertLess(compare_observations(lying, parcel([], length=400, width=250, height=150))[0], 0.5)
 
     def test_labels_raise_but_never_lower_the_physical_score(self):
         a = parcel([label(80, 40)], length=400, width=250, height=60)
-        same_label = parcel([label(80, 40)], length=420, width=240, height=70)
-        other_label = parcel([label(-60, 90, 45, (40, 30), (200, 120, 190), dhash="f0f0f0f0f0f0f0f0")],
-                             length=420, width=240, height=70)
+        same_label = parcel([label(80, 40)], length=403, width=248, height=60)
+        other_label = parcel([label(-60, 90, 45, (40, 30), (200, 120, 190))],
+                             length=403, width=248, height=60)
         boosted, details = compare_observations(a, same_label)
         unboosted, other = compare_observations(a, other_label)
         self.assertGreater(boosted, details["physical"])
         self.assertAlmostEqual(unboosted, other["physical"], places=2)
 
-    def test_black_and_dark_grey_bags_with_the_same_label_do_not_match(self):
+    def test_physical_gate_controls_when_identical_labels_can_boost_color(self):
         black = parcel([label(0, 0)], lab=(35, 128, 128))  # L* 14
         dark_grey = parcel([label(0, 0)], lab=(69, 127, 125))  # L* 27, delta-E 13.7
         confidence, details = compare_observations(black, dark_grey)
+        self.assertTrue(0.30 < details["physical"] < 0.50)
+        self.assertEqual(confidence, 1.0)
+        # With the stricter legacy gate, the same pair is rejected before label matching.
+        cfg = CompareConfig(universal_threshold=0.50)
+        confidence, details = compare_observations(black, dark_grey, cfg)
         self.assertLess(confidence, 0.5)
-        self.assertIn("different colour", details["rule"])
+        self.assertEqual(details["rule"], "universal confidence below threshold")
+        self.assertIsNone(details["identity"])
         self.assertGreater(compare_observations(black, parcel([label(0, 0)], lab=(30, 128, 128)))[0], 0.95)
 
     def test_breakdown_steps_add_up_to_the_confidence(self):
         a = parcel([label(80, 40)])
-        cases = [parcel([label(-80, -40)], length=420, height=70),  # physical losses + label boost
-                 parcel([label(0, 0)], lab=(60, 128, 128)),  # colour veto
+        cases = [parcel([label(-80, -40)], length=403),  # universal losses + sticker boost
+                 parcel([label(0, 0)], lab=(60, 128, 128)),  # universal rejection
                  parcel([], length=300, width=200, height=30)]  # no labels on one side
         for b in cases:
             confidence, details = compare_observations(a, b)
@@ -131,33 +290,52 @@ class CompareTest(unittest.TestCase):
         b["on_parcel"] = {"offset_along_mm": 30, "offset_across_mm": 20, "angle_deg": 13}
         _, parts = label_similarity(a, b)
         self.assertNotIn("position", parts)
-        self.assertGreater(parts["angle"], 0.5)
+        self.assertAlmostEqual(parts["angle"], np.exp(-0.5 * (13 / 9.48) ** 2))
 
-    def test_report_normalized_position_and_angle_tolerances(self):
+    def test_normalized_position_and_shortest_angle_tolerances(self):
         self.assertEqual(CompareConfig().label_position_tolerance, 0.0972)
-        a = label(0, 0, angle=0)
-        b = label(0, 0, angle=13)
+        a = label(0, 0, angle=39)
+        b = label(0, 0, angle=41)
         a["on_parcel"]["center_uv"] = [0.30, 0.70]
         b["on_parcel"]["center_uv"] = [0.36, 0.62]
         _, parts = label_similarity(a, b)
         distance = np.hypot(0.30 - 0.36, 0.70 - 0.62) / np.sqrt(2)
         self.assertAlmostEqual(parts["position"], np.exp(-0.5 * (distance / 0.0972) ** 2))
-        self.assertAlmostEqual(parts["angle"], np.exp(-0.5))
+        self.assertAlmostEqual(parts["angle"], np.exp(-0.5 * (2 / 9.48) ** 2))
 
-    def test_label_area_and_barcode_size_change_the_label_similarity(self):
-        def coded(size, area=7000.0):
-            item = label(0, 0)
-            item.update(area_mm2=area, barcodes=[{"text": None, "length_mm": size[0], "height_mm": size[1]}])
-            return item
+        cfg = CompareConfig(label_angle_tolerance_deg=1.0)
+        _, parts = label_similarity(label(0, 0, angle=89), label(0, 0, angle=-89), config=cfg)
+        self.assertAlmostEqual(parts["angle"], np.exp(-2))
 
-        same, parts = label_similarity(coded((60, 20)), coded((20.5, 60)))  # barcode measured turned
-        self.assertGreater(parts["barcode_size"], 0.95)
-        self.assertGreater(parts["area"], 0.95)
-        other, parts = label_similarity(coded((60, 20)), coded((80, 40), area=10000.0))
-        self.assertLess(parts["barcode_size"], 0.1)
-        self.assertLess(parts["area"], 0.2)
-        self.assertLess(other, same)
-        self.assertNotIn("barcode_size", label_similarity(label(0, 0), coded((60, 20)))[1])
+    def test_label_color_and_barcode_geometry_are_scored_in_their_own_pairs(self):
+        first = label(0, 0)
+        first.update(ink_ratio=0.1, area_mm2=7000, barcodes=[
+            {"text": None, "length_mm": 60, "height_mm": 20, "on_parcel": first["on_parcel"]}])
+        other = copy.deepcopy(first)
+        other.update(ink_ratio=0.2, area_mm2=3000)
+        self.assertEqual(label_similarity(first, other)[0], 1.0)
+        other["paper_lab"] = [180.0, 128.0, 128.0]
+        other["barcodes"][0].update(length_mm=20, height_mm=60)
+        cfg = CompareConfig()
+        _, details = compare_observations(parcel([first]), parcel([other]), config=cfg)
+        self.assertAlmostEqual(details["features"]["barcodes"], 1.0)
+        color_distance = (first["paper_lab"][0] - other["paper_lab"][0]) * 100.0 / 255.0
+        expected = np.exp(-0.5 * (color_distance / cfg.label_color_tolerance) ** 2)
+        self.assertAlmostEqual(details["features"]["labels"], round(expected, 3))
+        score, parts = label_similarity(first, other, config=cfg)
+        self.assertNotIn("area", parts)
+        self.assertNotIn("ink_ratio", parts)
+        cfg.label_weights["color"] = 2.0
+        self.assertAlmostEqual(label_similarity(first, other, config=cfg)[0], score ** 2)
+        self.assertEqual(len(details["label_pairs"]), 1)
+        self.assertEqual(len(details["barcode_pairs"]), 1)
+
+    def test_archived_squareness_does_not_change_the_score(self):
+        a = dict(parcel([]), squareness=0.2)
+        b = dict(parcel([]), squareness=0.9)
+        confidence, details = compare_observations(a, b)
+        self.assertEqual(confidence, 1.0)
+        self.assertNotIn("squareness", details["features"])
 
 
 class CommandHelpTest(unittest.TestCase):
@@ -367,6 +545,31 @@ class DatasetTest(unittest.TestCase):
         self.assertNotIn("EMPTY BELT MISSING", listed["A"])
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             parse_arguments(["--input", str(self.root / "Captures-A")])
+
+    def test_live_flow_tracks_motion_with_test12_settings(self):
+        live = load_datasets()["Live-Flow"]
+        dataset = load_datasets(self.manifest)["B"]
+        dataset.compare, dataset.temporal = live.compare, live.temporal
+
+        def fake_pipeline(args):
+            self.assertIn("--track-positions", args)
+            rows = []
+            for i, length in enumerate([400, 250]):
+                obs = parcel([], length=length)
+                obs.update(timestamp=f"2026-11-27T14:34:0{i}", center_plane_mm=[0, -196 * i])
+                rows.append(json.dumps({"file": f"frame{i}.zdf", "parcels": [obs]}))
+            (dataset.output_dir / "features.jsonl").write_text("\n".join(rows))
+            return 0
+
+        with patch("parcel_pipeline.main", side_effect=fake_pipeline), redirect_stdout(io.StringIO()):
+            info = run_dataset(dataset, comparisons=False)
+        catalog = json.loads((dataset.output_dir / "parcel_catalog.json").read_text())
+        self.assertEqual(info["packages"], 1)
+        self.assertEqual(catalog["parcels"][0]["passages"][0]["sighting_count"], 2)
+        self.assertEqual(catalog["parcels"][0]["sightings"][1]["reason"], "new package (no earlier passage matched)")
+        self.assertEqual(catalog["temporal"], info["temporal"])
+        self.assertEqual(live.compare, CompareConfig(match_threshold=0.89, universal_threshold=0.30,
+                                                    dimension_tolerance_fraction=0.10, volume_tolerance=0.12))
 
     def test_dataset_forwards_analysis_options(self):
         dataset = load_datasets(self.manifest)["B"]

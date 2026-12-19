@@ -4,13 +4,43 @@ Shared repository for the bachelor project on re-identifying parcels in a
 CEP bulk flow. Each part of the project lives in its own module folder so the
 team can develop them independently.
 
+## Label Up Test 2
+
+See the [replay guide](README-LABEL-UP-TEST2.md) for the input file,
+run command and reference result.
+
+## Test 12 with Live-Flow passage tracking
+
+Run from the repository root with the original Live-Flow captures and the
+[Zivid and YOLO environment](zivid_detection/README.md).
+
+~~~sh
+python zivid_detection/parcel_catalog.py --dataset Live-Flow --parcel-detector yolo --label-detector yolo --barcode-detector hybrid --timings
+~~~
+
+Live-Flow uses the original dimension and volume measurements, 90° matching
+and Test 12 thresholds. The tracker uses measured conveyor-plane centers and
+the November 27 calibration in [datasets.json](zivid_detection/datasets.json).
+Its minimum lap rule replaces the fixed timestamp gate. Other datasets retain
+their existing defaults. Each run rebuilds only its own output directory
+under `data/zivid/results/Test12-Tracking/Live-Flow/`.
+Temporal workflows finish the entire ordered replay before assigning IDs.
+Completed passages use median physical and associated-label measurements;
+each completed passage is compared with all earlier passages of every ID and the
+best passage score counts (barcode rule per passage pair). Joint assignment forbids
+overlapping passages sharing an ID but permits eligible nonoverlapping returns.
+The catalog saves passage aggregates, intervals and final decisions for every
+sighting. The pairwise CSV scores raw appearance independently of assignment.
+Per-frame height is the median and is also used to scale the footprint dimensions.
+Replaying saved features does not remeasure any dimensions.
+
 | Module | Contents |
 | --- | --- |
 | [model_training](model_training/README.md) | YOLO OBB training, annotation, validation, testing, detection, and Python/MATLAB analysis. |
 | [zivid_detection](zivid_detection/README.md) | Zivid 3D capture, parcel features, barcode detection and catalog matching. |
 | [zxing_decode](zxing_decode/README.md) | Standalone evaluation of saved YOLO barcode boxes with ZXing and the Zivid API. |
-| [features](features/) | One module per extracted parcel/label feature, used by `zivid_detection`. |
-| [legacy](legacy/README.md) | Features and prototypes that do not affect re-identification, kept for re-implementation. |
+| [features](features/) | The report's original preprocessing and feature implementations, used by `zivid_detection`. |
+| [legacy](legacy/README.md) | Original outline experiment kept for reference. |
 | [examples](examples/README.md) | Standalone samples and reference code pieces. |
 
 Each module has its own README with setup instructions, commands and tests.

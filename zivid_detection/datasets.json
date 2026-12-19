@@ -9,6 +9,19 @@
     "Live-Flow": {
       "input": "..\\data\\zivid\\raw\\Test-Captures-Live-Flow",
       "speed_mm_s": 200,
+      "results_root": "..\\data\\zivid\\results\\Test12-Tracking",
+      "compare": {
+        "match_threshold": 0.89,
+        "universal_threshold": 0.30,
+        "dimension_tolerance_fraction": 0.10,
+        "volume_tolerance": 0.12
+      },
+      "temporal": {
+        "min_lap_s": 170,
+        "max_gap_s": 4.0,
+        "position_tolerance_mm": 80,
+        "velocity_plane_mm_s": [-0.95, -195.98]
+      },
       "_comment": "Primary final-system recording. Belt speed 0.2 m/s and the default EmptyConveyor-RGB empty belt, as stated by the operator."
     },
     "Standstill": {"input": "..\\data\\zivid\\raw\\Test-Captures-SpeedTest-Standstill", "speed_mm_s": 0},
@@ -23,7 +36,11 @@
       "conveyor_transform": "configs\\ConveyorTransform.yml",
       "empty_conveyor": "..\\data\\zivid\\raw\\Test-Captures-FastSpeed-EmptyConveyor"
     },
-    "FastSpeed-MainDataV2": {"input": "..\\data\\zivid\\raw\\Test-Captures-FastSpeed-MainDataV2", "speed_mm_s": 200},
+    "FastSpeed-MainDataV2": {
+      "input": "../data/zivid/raw/Test-Captures-FastSpeed-MainDataV2",
+      "speed_mm_s": 200,
+      "results_root": "../data/zivid/results/Label-Up-Test2"
+    },
     "LabelsDown": {"input": "..\\data\\zivid\\raw\\Test-Captures-LabelsDown", "speed_mm_s": 200},
     "Overlap": {"input": "..\\data\\zivid\\raw\\Test-Captures-Overlap", "speed_mm_s": 200}
   }

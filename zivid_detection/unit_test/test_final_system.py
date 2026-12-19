@@ -41,25 +41,22 @@ def test_continuous_frames_then_identical_adjacent_passage_then_return():
 
 def test_minimum_lap_boundary_and_old_sighting_cannot_bypass_veto():
     catalog = ParcelCatalog(temporal=CONFIG)
-    assert catalog.add_frame("first", [observation(0)])[0][0] == "PKG-001"
-    assert catalog.add_frame("return", [observation(10)])[0][0] == "PKG-001"
-    assert catalog.add_frame("too-soon", [observation(12)])[0][0] == "PKG-002"
-    assert catalog.last_temporal_exclusions[0]["elapsed_s"] == 2
+    results = catalog.replay_temporal([record(0, 0), record(10, 0), record(12, 0)])
+    assert [frame[1][0][0] for frame in results] == ["PKG-001", "PKG-001", "PKG-002"]
+    assert results[-1][1][0][1].breakdown["temporal_exclusions"][0]["elapsed_s"] == 2
 
 
 def test_simultaneous_identical_parcels_and_ambiguous_continuity_are_not_joined():
     catalog = ParcelCatalog(temporal=CONFIG)
-    results = catalog.add_frame("a", [observation(0, 0), observation(0, 2)])
+    results = catalog.replay_temporal([record(0, 0, 2), record(0.5, 51)])[0][1]
     assert len({r[0] for r in results}) == 2
-    catalog.add_frame("b", [observation(0.5, 51)])
     assert catalog.parcels[-1].sightings[-1].observation["passage"]["status"] == "uncertain_continuity"
 
 
 @pytest.mark.parametrize("centers", [(50, 54), (54, 50)])
 def test_continuation_cannot_be_stolen_by_an_identical_nearby_parcel(centers):
     catalog = ParcelCatalog(temporal=CONFIG)
-    catalog.add_frame("a", [observation(0)])
-    results = catalog.add_frame("b", [observation(0.5, x) for x in centers])
+    results = catalog.replay_temporal([record(0, 0), record(0.5, *centers)])[1][1]
     assert results[centers.index(50)][0] == "PKG-001"
     assert results[centers.index(54)][0] == "PKG-002"
 
@@ -86,7 +83,7 @@ def test_temporal_requires_geometry_and_consistent_timezones():
         obs = observation(0)
         obs.pop(key)
         with pytest.raises(ValueError):
-            ParcelCatalog(temporal=CONFIG).add_frame("a", [obs])
+            ParcelCatalog(temporal=CONFIG).replay_temporal([{"file": "a", "parcels": [obs]}])
     rows = [record(0), {**record(1), "timestamp": observation(1)["timestamp"] + "+00:00"}]
     with pytest.raises(ValueError, match="timezone"):
         validate_records(rows)
@@ -117,7 +114,7 @@ def test_independent_runs_and_legacy_catalogs_and_non_destructive_outputs():
         catalog = ParcelCatalog.load(first / "run_01" / "baseline_catalog.json")
         assert catalog.parcels[0].id == "PKG-001"
         temporal_catalog = ParcelCatalog(temporal=CONFIG)
-        temporal_catalog.add_frame("a", [observation(0)])
+        temporal_catalog.replay_temporal([record(0, 0)])
         path = Path(folder) / "temporal.json"
         temporal_catalog.save(path)
         with pytest.raises(ValueError, match="replay"):
@@ -149,6 +146,17 @@ def test_temporal_replay_does_not_mutate_reusable_features():
     assert rows == original
 
 
+def test_temporal_empty_frames_close_tracks_and_latency_is_offline():
+    catalog, decisions, metrics = replay([record(0, 0), record(2), record(10, 0)], CONFIG)
+    assert [d["package"] for d in decisions] == ["PKG-001", "PKG-001"]
+    assert len(catalog.parcels[0].passages) == 2
+    assert not catalog.passage_tracker.tracks
+    assert metrics["matching_latency_scope"] == "complete offline replay"
+    assert metrics["identity_availability"] == "after complete replay"
+    with pytest.raises(ValueError, match="deferred"):
+        ParcelCatalog(temporal=CONFIG).add_frame("a", [observation(0)])
+
+
 def test_catalog_settings_change_matches_and_overviews_are_opt_in():
     root = Path(__file__).resolve().parents[2] / "data" / "zivid" / "results"
     root.mkdir(parents=True, exist_ok=True)
@@ -162,13 +170,19 @@ def test_catalog_settings_change_matches_and_overviews_are_opt_in():
         features = folder / "input.jsonl"
         features.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
         settings = folder / "settings.json"
-        settings.write_text(json.dumps({"config": {"weights": {"volume": 0}}}), encoding="utf-8")
+        settings.write_text(json.dumps({"config": {
+            "weights": {"volume": 0}, "ink_tolerance": 0.05, "label_weights": {"ink_ratio": 2.0},
+            "label_angle_tolerance": 0.05,
+        }}), encoding="utf-8")
         args = ["--features", str(features), "--output-root", directory]
         default = run(parse_arguments(args))
         tuned = run(parse_arguments([*args, "--catalog-settings", str(settings), "--overviews"]))
         for path, expected in ((default, 2), (tuned, 1)):
             summary = json.loads((path / "summary.json").read_text(encoding="utf-8"))
             assert summary["runs"]["run_01"]["modes"]["baseline"]["packages"] == expected
+            assert "ink_tolerance" not in summary["config"]
+            assert "ink_ratio" not in summary["config"]["label_weights"]
+            assert summary["config"]["label_angle_tolerance_deg"] == 9.48
         assert not (default / "run_01" / "baseline").exists()
         assert (tuned / "run_01" / "baseline" / "catalog_overview.jpg").is_file()
         settings.write_text(json.dumps({"config": {"weights": {"perimeter": 0}}}), encoding="utf-8")
